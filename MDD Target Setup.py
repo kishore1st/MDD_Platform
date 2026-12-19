@@ -259,6 +259,61 @@ for path in PATCH_TARGETS:
 
 # Re-run the config loader now that silver tables exist — applies deferred PII masks/tags.
 run_job_and_wait("MDD Config Loader Job")
+print("PII governance catch-up done.")
+
+# COMMAND ----------
+
+# DBTITLE 1,Attach agent skills
+# Cell 7 — attach the MDD agent skills (mdd-greenfield-deploy + mdd-lakehouse-framework)
+# from bundle_assets/agent_skills into this workspace's assistant skills folders.
+# Skill text is repointed at THIS workspace during the copy (job ids + catalog, like
+# every other patched artifact). Workspace-wide location first (/Workspace/.assistant/skills,
+# every user's assistant), deploying user's own folder as fallback.
+from databricks.sdk.service.workspace import ExportFormat, ObjectType
+
+SKILLS_SRC = f"{BUNDLE_WS}/bundle_assets/agent_skills"
+
+def ws_list_safe(p):
+    try:
+        return list(w.workspace.list(p))
+    except Exception:
+        return []
+
+def copy_skill_tree(src_dir, dst_dir):
+    copied = []
+    for obj in ws_list_safe(src_dir):
+        name = (obj.path or "").rstrip("/").split("/")[-1]
+        if obj.object_type == ObjectType.DIRECTORY:
+            copied += copy_skill_tree(obj.path, f"{dst_dir}/{name}")
+        else:
+            buf = io.BytesIO()
+            w.workspace.download(obj.path, output=buf)
+            text = substitute(buf.getvalue().decode("utf-8"))
+            w.workspace.upload(f"{dst_dir}/{name}", text.encode("utf-8"), format=ExportFormat.AUTO, overwrite=True)
+            copied.append(f"{dst_dir}/{name}")
+    return copied
+
+skills = sorted(o.path.rstrip("/").split("/")[-1] for o in ws_list_safe(SKILLS_SRC))
+if not skills:
+    print("WARN: no agent skills under bundle_assets/agent_skills (older bundle) — skipping attach")
+else:
+    me = w.current_user.me().user_name
+    placed = None
+    for dst_root in ("/Workspace/.assistant/skills", f"/Workspace/Users/{me}/.assistant/skills"):
+        try:
+            n = 0
+            for s in skills:
+                n += len(copy_skill_tree(f"{SKILLS_SRC}/{s}", f"{dst_root}/{s}"))
+            print(f"agent skills attached at {dst_root}: {n} files, skills {skills}")
+            placed = dst_root
+            break
+        except Exception as e:
+            print(f"could not attach at {dst_root}: {str(e)[:160]}")
+    if placed is None:
+        print("WARN: automatic attach failed — copy bundle_assets/agent_skills/* into /Workspace/.assistant/skills/ manually")
+    else:
+        print("skills index at session start — open a NEW assistant chat in this workspace to use them")
+
 print("\nSETUP COMPLETE. Next: run the 'MDD Target Smoke Test' job.")
 
 # COMMAND ----------
