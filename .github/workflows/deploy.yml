@@ -52,7 +52,8 @@ jobs:
             echo ""
             echo "Interpretation:"
             echo "  invalid_client -> wrong DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET pair (or the secret is a PAT instead of an OAuth secret)"
-            echo "  401/403        -> service principal exists but is NOT added to THIS workspace (account-level only is not enough)"
+            echo "  401            -> service principal exists but is NOT added to THIS workspace (account-level only is not enough)"
+            echo "  403 access_denied 'Scopes ... not assigned' -> the client id/secret pair is from an OAuth App Connection (SSO app), NOT a service-principal OAuth secret. Fix: workspace Admin settings -> Identity -> Service principals -> <your SP> -> OAuth secrets -> Generate secret; use that SP's Application ID + secret."
             echo "  404 empty body -> host above is not a workspace URL - it must be https://dbc-<id>.cloud.databricks.com with no query/path"
             exit 1
           fi
