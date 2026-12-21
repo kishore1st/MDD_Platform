@@ -33,7 +33,12 @@ jobs:
         uses: databricks/setup-cli@main
       - name: Pre-flight auth check (exact cause when auth fails)
         run: |
-          code=$(curl -s -o /tmp/oidc_resp.json -w "%{http_code}" -X POST "$DATABRICKS_HOST/oidc/v1/token" \
+          # Normalize DATABRICKS_HOST: strip query strings (?o=...) and trailing slashes
+          CLEAN_HOST="${DATABRICKS_HOST%%\?*}"
+          CLEAN_HOST="${CLEAN_HOST%/}"
+          echo "Using host: $CLEAN_HOST"
+          echo "DATABRICKS_HOST=$CLEAN_HOST" >> "$GITHUB_ENV"
+          code=$(curl -s -o /tmp/oidc_resp.json -w "%{http_code}" -X POST "$CLEAN_HOST/oidc/v1/token" \
             -d grant_type=client_credentials \
             -d client_id="$DATABRICKS_CLIENT_ID" \
             -d client_secret="$DATABRICKS_CLIENT_SECRET" \
@@ -48,7 +53,7 @@ jobs:
             echo "Interpretation:"
             echo "  invalid_client -> wrong DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET pair (or the secret is a PAT instead of an OAuth secret)"
             echo "  401/403        -> service principal exists but is NOT added to THIS workspace (account-level only is not enough)"
-            echo "  404            -> wrong DATABRICKS_HOST"
+            echo "  404 empty body -> host above is not a workspace URL - it must be https://dbc-<id>.cloud.databricks.com with no query/path"
             exit 1
           fi
         env:
@@ -58,7 +63,6 @@ jobs:
       - name: Bundle validate (strict)
         run: databricks bundle validate --strict -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Deploy bundle
@@ -67,21 +71,18 @@ jobs:
             --var="catalog_name=${{ inputs.catalog_name }}" \
             --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bootstrap target (setup)
         if: ${{ inputs.run_setup_and_smoke }}
         run: databricks bundle run mdd_target_setup -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Smoke test (13 checks must PASS)
         if: ${{ inputs.run_setup_and_smoke }}
         run: databricks bundle run mdd_target_smoke_test -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Post-deploy next steps (manual mode)
