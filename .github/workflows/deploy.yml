@@ -31,6 +31,30 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Databricks CLI
         uses: databricks/setup-cli@main
+      - name: Pre-flight auth check (exact cause when auth fails)
+        run: |
+          code=$(curl -s -o /tmp/oidc_resp.json -w "%{http_code}" -X POST "$DATABRICKS_HOST/oidc/v1/token" \
+            -d grant_type=client_credentials \
+            -d client_id="$DATABRICKS_CLIENT_ID" \
+            -d client_secret="$DATABRICKS_CLIENT_SECRET" \
+            -d scope=all-apis)
+          echo "OAuth token endpoint returned HTTP $code"
+          if [ "$code" = "200" ]; then
+            echo "Credentials are VALID - auth is not the problem."
+          else
+            echo "Token request failed. Response body (secret values are masked by GitHub):"
+            cat /tmp/oidc_resp.json || true
+            echo ""
+            echo "Interpretation:"
+            echo "  invalid_client -> wrong DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET pair (or the secret is a PAT instead of an OAuth secret)"
+            echo "  401/403        -> service principal exists but is NOT added to THIS workspace (account-level only is not enough)"
+            echo "  404            -> wrong DATABRICKS_HOST"
+            exit 1
+          fi
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bundle validate (strict)
         run: databricks bundle validate --strict -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
