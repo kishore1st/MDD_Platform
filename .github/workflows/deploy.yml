@@ -14,7 +14,7 @@ on:
       warehouse_name:
         description: "Client SQL warehouse name"
         required: false
-        default: "Starter Warehouse"
+        default: "Serverless Starter Warehouse"
         type: string
       job_run_as:
         description: "Optional: workspace identity (e.g. a user email) for jobs to run as, when the deploying service principal is rejected as run_as"
