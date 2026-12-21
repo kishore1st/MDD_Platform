@@ -16,11 +16,6 @@ on:
         required: false
         default: "Serverless Starter Warehouse"
         type: string
-      job_run_as:
-        description: "Optional: workspace identity (e.g. a user email) for jobs to run as, when the deploying service principal is rejected as run_as"
-        required: false
-        default: ""
-        type: string
       run_setup_and_smoke:
         description: "Also run mdd_target_setup + mdd_target_smoke_test after deploy (~25 min) — full client deploy from GitHub"
         required: false
@@ -67,48 +62,27 @@ jobs:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bundle validate (strict)
-        run: |
-          RUN_AS_ARG=""
-          if [ -n "${{ inputs.job_run_as }}" ]; then RUN_AS_ARG="--var=job_run_as=${{ inputs.job_run_as }}"; fi
-          databricks bundle validate --strict -t prod \
-            --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            $RUN_AS_ARG
+        run: databricks bundle validate --strict -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Deploy bundle
         run: |
-          RUN_AS_ARG=""
-          if [ -n "${{ inputs.job_run_as }}" ]; then RUN_AS_ARG="--var=job_run_as=${{ inputs.job_run_as }}"; fi
           databricks bundle deploy -t prod \
             --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            $RUN_AS_ARG
+            --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bootstrap target (setup)
         if: ${{ inputs.run_setup_and_smoke }}
-        run: |
-          RUN_AS_ARG=""
-          if [ -n "${{ inputs.job_run_as }}" ]; then RUN_AS_ARG="--var=job_run_as=${{ inputs.job_run_as }}"; fi
-          databricks bundle run mdd_target_setup -t prod \
-            --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            $RUN_AS_ARG
+        run: databricks bundle run mdd_target_setup -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Smoke test (13 checks must PASS)
         if: ${{ inputs.run_setup_and_smoke }}
-        run: |
-          RUN_AS_ARG=""
-          if [ -n "${{ inputs.job_run_as }}" ]; then RUN_AS_ARG="--var=job_run_as=${{ inputs.job_run_as }}"; fi
-          databricks bundle run mdd_target_smoke_test -t prod \
-            --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            $RUN_AS_ARG
+        run: databricks bundle run mdd_target_smoke_test -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}

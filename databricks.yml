@@ -16,9 +16,6 @@ include:
   - resources/*.yml
 
 variables:
-  job_run_as:
-    description: "Identity jobs run as. Default: the deploying user/service principal. Override with a workspace user email when the deploying SP is rejected as run_as."
-    default: ${workspace.current_user.userName}
   catalog_name:
     description: >-
       Name of the MDD catalog to create/populate in the TARGET workspace. Drives the
@@ -43,5 +40,3 @@ targets:
       # Deterministic deploy location in the target workspace: notebooks, configs,
       # dashboard/alert sources and capture files all land here (same paths as source).
       root_path: /Workspace/MDD_DataPlatform
-    run_as:
-      user_name: ${var.job_run_as}
