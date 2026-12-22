@@ -45,7 +45,7 @@ for r in spark.sql(f"SHOW VOLUMES IN {CAT}.landing").collect():
 
 # DBTITLE 1,Helpers
 # Cell 2 — helpers: job lookup, run-and-wait, workspace-file -> volume copy
-import io, json, time, posixpath
+import json, time, posixpath
 from databricks.sdk import WorkspaceClient
 
 w = WorkspaceClient()
@@ -92,9 +92,7 @@ def run_job_and_wait(name, timeout_minutes=25):
 
 def ws_read_text(path):
     """Read a workspace file as text (SDK download)."""
-    buf = io.BytesIO()
-    w.workspace.download(path, output=buf)
-    return buf.getvalue().decode("utf-8")
+    return w.workspace.download(path).read().decode("utf-8")
 
 def copy_ws_dir_to_volume(ws_dir, volume_dir, text_fn=None):
     """Copy every file under a workspace directory into a UC volume directory.
@@ -239,12 +237,11 @@ PATCH_TARGETS = sorted(
 for path in PATCH_TARGETS:
     try:
         is_notebook = not path.endswith((".json", ".yml", ".yaml", ".csv", ".md"))
-        buf = io.BytesIO()
         if is_notebook:
-            w.workspace.download(path, format="SOURCE", output=buf)
+            raw = w.workspace.download(path, format="SOURCE").read()
         else:
-            w.workspace.download(path, output=buf)
-        src = buf.getvalue().decode("utf-8")
+            raw = w.workspace.download(path).read()
+        src = raw.decode("utf-8")
         new_src = substitute(src)
         if new_src != src:
             if is_notebook:
@@ -286,9 +283,7 @@ def copy_skill_tree(src_dir, dst_dir):
         if obj.object_type == ObjectType.DIRECTORY:
             copied += copy_skill_tree(obj.path, f"{dst_dir}/{name}")
         else:
-            buf = io.BytesIO()
-            w.workspace.download(obj.path, output=buf)
-            text = substitute(buf.getvalue().decode("utf-8"))
+            text = substitute(w.workspace.download(obj.path).read().decode("utf-8"))
             w.workspace.upload(f"{dst_dir}/{name}", text.encode("utf-8"), format=ExportFormat.AUTO, overwrite=True)
             copied.append(f"{dst_dir}/{name}")
     return copied

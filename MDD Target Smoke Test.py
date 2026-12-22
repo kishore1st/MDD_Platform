@@ -21,7 +21,7 @@
 
 # DBTITLE 1,Helpers
 # Cell 1 — helpers (same contract as the setup notebook)
-import io, json, time, posixpath
+import json, time, posixpath
 from databricks.sdk import WorkspaceClient
 
 w = WorkspaceClient()
@@ -72,9 +72,7 @@ def run_job_and_wait(name, timeout_minutes=25):
         time.sleep(15)
 
 def ws_read_text(path):
-    buf = io.BytesIO()
-    w.workspace.download(path, output=buf)
-    return buf.getvalue().decode("utf-8")
+    return w.workspace.download(path).read().decode("utf-8")
 
 print("helpers ready")
 
