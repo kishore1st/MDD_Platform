@@ -71,6 +71,70 @@ def run_job_and_wait(name, timeout_minutes=25):
             raise TimeoutError(f"Job {name} run {run.run_id} exceeded {timeout_minutes} min")
         time.sleep(15)
 
+# In-process fallback for workspaces that cap concurrent job runs (e.g. Free
+# Edition's 1-active-run limit): a child job can never start while THIS run holds
+# the only slot, so run_job_and_wait would deadlock until timeout. run_step gives
+# the child 3 minutes to start; if it never does, the queued run is cancelled and
+# the same notebooks are executed inline via dbutils.notebook.run (no job run needed).
+NB_ROOT = BUNDLE_WS[len("/Workspace"):] if BUNDLE_WS.startswith("/Workspace") else BUNDLE_WS
+
+def run_notebook_inline(nb_path, timeout_seconds, params):
+    print(f"[inline] {nb_path} (timeout {timeout_seconds}s, params={params})")
+    dbutils.notebook.run(nb_path, timeout_seconds, dict(params))
+
+def _inline_orchestration():
+    run_notebook_inline(f"{NB_ROOT}/MDD Metadata-Driven Pipeline Framework", 1800, {"catalog_name": CAT})
+
+def _inline_ops_views_refresh():
+    for nb in ("MDD Ops View Builder (v_storage_footprint)",
+               "MDD Ops View Builder (v_file_lifecycle_cost)",
+               "MDD Ops View Builder (source-driven views)"):
+        run_notebook_inline(f"{NB_ROOT}/{nb}", 900, {"catalog_name": CAT})
+
+INLINE_FALLBACK = {
+    "MDD Pipeline Orchestration Job": _inline_orchestration,
+    "MDD Ops Views Refresh Job": _inline_ops_views_refresh,
+}
+
+def run_step(name, timeout_minutes=25):
+    """run_job_and_wait with a concurrent-run-limit escape hatch (see comment above)."""
+    jid = job_id_by_name(name)
+    if jid is None:
+        raise ValueError(f"Job not found in this workspace: {name}. Was the bundle deployed first?")
+    run = w.jobs.run_now(int(jid))
+    deadline = time.time() + timeout_minutes * 60
+    first_check = None
+    saw_running = False
+    while True:
+        r = w.jobs.get_run(run.run_id)
+        state = str(r.state.life_cycle_state)
+        if state == "RUNNING":
+            saw_running = True
+        if state in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
+            result = str(r.state.result_state)
+            print(f"{name}: {state} / {result}")
+            if result != "SUCCESS":
+                raise RuntimeError(f"Job {name} run {run.run_id} finished with {result}: "
+                                   f"{r.state.state_message}")
+            return run
+        if first_check is None:
+            first_check = time.time()
+        if not saw_running and time.time() - first_check > 180:
+            if name not in INLINE_FALLBACK:
+                raise TimeoutError(f"Job {name} stayed queued >3 min under the workspace's "
+                                   f"concurrent-run limit and has no inline fallback")
+            try:
+                w.jobs.cancel_run(run.run_id)
+            except Exception:
+                pass
+            print(f"{name}: stayed queued >3 min while this run holds the workspace's job slot "
+                  f"(concurrent-run limit) -> running inline instead")
+            INLINE_FALLBACK[name]()
+            return None
+        if time.time() > deadline:
+            raise TimeoutError(f"Job {name} run {run.run_id} did not finish within {timeout_minutes} min")
+        time.sleep(15)
+
 def ws_read_text(path):
     return w.workspace.download(path).read().decode("utf-8")
 
@@ -90,11 +154,11 @@ for src in SAMPLE_SOURCES:
             dbutils.fs.put(f"{dst_dir}/{fname}", text, overwrite=True)
             print(f"  uploaded {src}/{fname} ({len(text)} bytes)")
 
-run_job_and_wait("MDD Pipeline Orchestration Job", timeout_minutes=30)
+run_step("MDD Pipeline Orchestration Job", timeout_minutes=30)
 print("pipeline run finished")
 # Rebuild the source-driven ops views now that real data has landed (builders are
 # config-driven, so they include exactly this catalog's sources — never missing).
-run_job_and_wait("MDD Ops Views Refresh Job", timeout_minutes=20)
+run_step("MDD Ops Views Refresh Job", timeout_minutes=20)
 print("ops views refreshed")
 
 # COMMAND ----------
@@ -216,4 +280,5 @@ print(f"\n{len(results) - failed}/{len(results)} checks passed")
 assert failed == 0, f"{failed} smoke test checks FAILED — review output above before going live."
 
 # COMMAND ----------
+
 
