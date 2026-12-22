@@ -123,6 +123,7 @@ def run_notebook_inline(nb_path, timeout_seconds, params):
         def __getattr__(self, n): return getattr(self._real, n)
     class _Dbutils:
         def __init__(self, real):
+            self._real = real          # REQUIRED: __getattr__ falls back to it (missing = infinite recursion)
             self.widgets = _Widgets(real.widgets)
             self.notebook = _Notebook(real.notebook)
         def __getattr__(self, n): return getattr(self._real, n)
