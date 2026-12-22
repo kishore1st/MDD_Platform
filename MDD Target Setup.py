@@ -120,19 +120,23 @@ INLINE_FALLBACK = {
 }
 
 def run_step(name, timeout_minutes=25):
-    """run_job_and_wait with a concurrent-run-limit escape hatch (see comment above)."""
+    """run_job_and_wait hardened for workspace concurrent-active-run limits
+    (e.g. Free Edition's 1-run cap, queue reason ACTIVE_RUNS_LIMIT_REACHED):
+      - the timeout clock starts only when the child actually starts executing,
+        so time spent queued never burns the deadline;
+      - the queue reason is logged as it changes;
+      - if the child is STILL queued after 3 minutes it can never get a slot while
+        this run holds one -> cancel it and run the step inline instead."""
     jid = job_id_by_name(name)
     if jid is None:
         raise ValueError(f"Job not found in this workspace: {name}. Was the bundle deployed first?")
     run = w.jobs.run_now(int(jid))
-    deadline = time.time() + timeout_minutes * 60
-    first_check = None
-    saw_running = False
+    queue_deadline = time.time() + 180          # max wait for the child to START
+    exec_deadline = None                        # timeout counts EXECUTION, not queue time
+    last_msg = ""
     while True:
         r = w.jobs.get_run(run.run_id)
         state = str(r.state.life_cycle_state)
-        if state == "RUNNING":
-            saw_running = True
         if state in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
             result = str(r.state.result_state)
             print(f"{name}: {state} / {result}")
@@ -140,22 +144,29 @@ def run_step(name, timeout_minutes=25):
                 raise RuntimeError(f"Job {name} run {run.run_id} finished with {result}: "
                                    f"{r.state.state_message}")
             return run
-        if first_check is None:
-            first_check = time.time()
-        if not saw_running and time.time() - first_check > 180:
+        if state == "RUNNING" and exec_deadline is None:
+            exec_deadline = time.time() + timeout_minutes * 60
+            print(f"{name}: started executing (timeout clock started now, not at trigger)")
+        msg = r.state.state_message or ""
+        if msg and msg != last_msg and exec_deadline is None:
+            last_msg = msg
+            print(f"{name}: {state} - {msg[:160]}")
+        if exec_deadline is not None and time.time() > exec_deadline:
+            raise TimeoutError(f"Job {name} run {run.run_id} did not finish within "
+                               f"{timeout_minutes} min of execution")
+        if exec_deadline is None and time.time() > queue_deadline:
             if name not in INLINE_FALLBACK:
-                raise TimeoutError(f"Job {name} stayed queued >3 min under the workspace's "
-                                   f"concurrent-run limit and has no inline fallback")
+                raise TimeoutError(f"Job {name} still queued after 3 min (last reason: "
+                                   f"{last_msg[:120]}) and has no inline fallback")
             try:
                 w.jobs.cancel_run(run.run_id)
             except Exception:
                 pass
-            print(f"{name}: stayed queued >3 min while this run holds the workspace's job slot "
-                  f"(concurrent-run limit) -> running inline instead")
+            print(f"{name}: still queued after 3 min (last reason: {last_msg[:160]}) - the "
+                  f"child cannot get a run slot while this run holds one (workspace "
+                  f"concurrent-active-run limit) -> running inline instead")
             INLINE_FALLBACK[name]()
             return None
-        if time.time() > deadline:
-            raise TimeoutError(f"Job {name} run {run.run_id} did not finish within {timeout_minutes} min")
         time.sleep(15)
 
 def ws_read_text(path):
