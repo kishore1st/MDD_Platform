@@ -60,9 +60,15 @@ if PRINCIPAL:
     for sch, vol in VOLUMES:
         spark.sql(f"GRANT READ VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
         spark.sql(f"GRANT WRITE VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
+    # MANAGE on the catalog lets users manage privileges on the catalog and everything
+    # inside it (schemas/tables/views/volumes) from the Permissions tab or SQL — future
+    # grant changes need no admin and no redeploy.
+    spark.sql(f"GRANT MANAGE ON CATALOG {CAT} TO {PRINCIPAL}")
     print(f"FULL catalog grants applied to {PRINCIPAL}: USE SCHEMA + SELECT + MODIFY + "
           f"CREATE TABLE on all {len(SCHEMAS)} schemas, READ + WRITE VOLUME on all "
-          f"{len(VOLUMES)} volumes — users can browse, upload files/configs, and create tables")
+          f"{len(VOLUMES)} volumes, plus MANAGE on the catalog (self-service grant "
+          f"management) — users can browse, upload files/configs, create tables, and "
+          f"manage future grants themselves")
 else:
     print("WARN: could not grant to 'account users' or 'users' — have an admin grant "
           f"USE CATALOG on {CAT}, USE SCHEMA/SELECT/MODIFY/CREATE TABLE on its schemas, "
