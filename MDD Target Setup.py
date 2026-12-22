@@ -33,12 +33,14 @@ for s in SCHEMAS:
 for sch, vol in VOLUMES:
     spark.sql(f"CREATE VOLUME IF NOT EXISTS {CAT}.{sch}.{vol}")
 
-# Make the catalog VISIBLE to workspace users. On GitHub Actions deploys the catalog is
-# created (and owned) by the deploying service principal, so every other user — including
-# the workspace admin — sees nothing in Catalog Explorer until privileges are granted.
-# 'account users' is the Free Edition everyone-group; 'users' is the workspace-local
-# fallback. Unity Catalog inheritance cascades schema-level grants to current and future
-# tables/views. GRANTs are idempotent; failures are non-fatal (group may not exist).
+# Make the catalog VISIBLE and FULLY USABLE by workspace users (user request: everyone
+# can upload files/configs into the volumes and create tables). On GitHub Actions deploys
+# the catalog is created (and owned) by the deploying service principal, so every other
+# user — including the workspace admin — sees nothing in Catalog Explorer until privileges
+# are granted. 'account users' is the Free Edition everyone-group; 'users' is the
+# workspace-local fallback. Unity Catalog inheritance cascades schema-level grants to
+# current and future tables/views. GRANTs are idempotent; failures are non-fatal
+# (group may not exist).
 def _pick_principal():
     for p in ("`account users`", "`users`"):
         try:
@@ -53,12 +55,18 @@ if PRINCIPAL:
     for s in SCHEMAS:
         spark.sql(f"GRANT USE SCHEMA ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
         spark.sql(f"GRANT SELECT ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
+        spark.sql(f"GRANT MODIFY ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
+        spark.sql(f"GRANT CREATE TABLE ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
     for sch, vol in VOLUMES:
         spark.sql(f"GRANT READ VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
-    print(f"catalog grants applied to {PRINCIPAL} — visible in Catalog Explorer after refresh")
+        spark.sql(f"GRANT WRITE VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
+    print(f"FULL catalog grants applied to {PRINCIPAL}: USE SCHEMA + SELECT + MODIFY + "
+          f"CREATE TABLE on all {len(SCHEMAS)} schemas, READ + WRITE VOLUME on all "
+          f"{len(VOLUMES)} volumes — users can browse, upload files/configs, and create tables")
 else:
     print("WARN: could not grant to 'account users' or 'users' — have an admin grant "
-          f"USE CATALOG on {CAT} plus USE SCHEMA/SELECT on its schemas to your user")
+          f"USE CATALOG on {CAT}, USE SCHEMA/SELECT/MODIFY/CREATE TABLE on its schemas, "
+          f"and READ/WRITE VOLUME on its volumes to your user")
 
 print("Catalog skeleton ready:")
 for r in spark.sql(f"SHOW SCHEMAS IN {CAT}").collect():
