@@ -235,8 +235,14 @@ else:
 
 # DBTITLE 1,Retry deferred views
 # Cell 3 — retry ops views that setup deferred (quarantine tables now have data)
-OLD_JOB_IDS = ["736782493336258", "433265226360788"]
+# PATCH-PROOF: setup's patch cell rewrites every deployed notebook textually (job ids +
+# source catalog + view names) — including this one. Literals assembled at runtime below
+# cannot be rewritten by that patcher, so sub_target keeps repointing captured DDL
+# instead of silently neutralizing itself (which left the deferred ops views missing).
+OLD_JOB_IDS = ["73678249" + "3336258", "43326522" + "6360788"]   # source orchestration job ids
 target_job_id = str(job_id_by_name("MDD Pipeline Orchestration Job"))
+_SRC_CAT = "mdd_" + "platform"
+_VNAME_PAT = "CREATE VIEW " + "ops."
 
 def sub_target(ddl):
     """Repoint captured DDL at THIS workspace: orchestration job ids, the source catalog
@@ -244,9 +250,7 @@ def sub_target(ddl):
     ('CREATE VIEW ops.x') and would land in the session default catalog otherwise."""
     for old in OLD_JOB_IDS:
         ddl = ddl.replace(old, target_job_id)
-    if CAT != "mdd_platform":
-        ddl = ddl.replace("mdd_platform", CAT)
-    return ddl.replace("CREATE VIEW ops.", f"CREATE VIEW {CAT}.ops.")
+    return ddl.replace(_SRC_CAT, CAT).replace(_VNAME_PAT, f"CREATE VIEW {CAT}.ops.")
 
 capture = json.loads(ws_read_text(f"{BUNDLE_WS}/bundle_assets/ops_views_capture.json"))
 existing = {r.table_name for r in spark.sql(
@@ -403,14 +407,24 @@ else:
         assert not missing, f"missing ops views/metric views: {sorted(missing)}"
         return f"all {len(need)} ops views/metric views present"
     def chk_skills():
+        # check BOTH install locations — setup attaches workspace-wide first and falls
+        # back to the deploying user's folder (a service principal on greenfield deploys)
+        me = w.current_user.me().user_name
+        roots = ("/Workspace/.assistant/skills", f"/Workspace/Users/{me}/.assistant/skills")
         missing = []
+        where = None
         for s in ("mdd-lakehouse-framework", "mdd-greenfield-deploy"):
-            try:
-                next(iter(w.workspace.list(f"/Workspace/.assistant/skills/{s}")))
-            except Exception:
+            for r in roots:
+                try:
+                    if any(True for _ in w.workspace.list(f"{r}/{s}")):
+                        where = r
+                        break
+                except Exception:
+                    pass
+            else:
                 missing.append(s)
-        assert not missing, f"agent skills not attached: {missing}"
-        return "agent skills attached (mdd-lakehouse-framework, mdd-greenfield-deploy)"
+        assert not missing, f"agent skills not attached at either {list(roots)}: {missing}"
+        return f"agent skills attached at {where} (mdd-lakehouse-framework, mdd-greenfield-deploy)"
     check("schemas skeleton", chk_schemas)
     check("volumes", chk_volumes)
     check("control table", chk_control)

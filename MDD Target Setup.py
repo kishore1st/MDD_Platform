@@ -291,22 +291,29 @@ for sch in ("audit", "bronze", "silver", "quarantine"):
 # Cell 5 — apply captured ops views, substituting orchestration job IDs.
 # Source-workspace job IDs embedded in DDL (real orchestration job + the stale one in the
 # costing notebooks) are replaced with THIS workspace's orchestration job id.
-OLD_JOB_IDS = ["736782493336258", "433265226360788"]
+# PATCH-PROOF SENTINELS: cell 7 rewrites every deployed notebook textually (job ids +
+# source catalog + view names), including THIS notebook — literals assembled at runtime
+# below cannot be rewritten by that patcher, so substitution keeps working on every
+# subsequent run instead of silently neutralizing itself.
+OLD_JOB_IDS = ["73678249" + "3336258", "43326522" + "6360788"]   # source orchestration job ids
 target_job_id = job_id_by_name("MDD Pipeline Orchestration Job")
 assert target_job_id, "Orchestration job not found"
 target_job_id = str(target_job_id)
 print(f"Target orchestration job id: {target_job_id}")
+_SRC_CAT = "mdd_" + "platform"              # source catalog sentinel (patch-proof)
+_VNAME_PAT = "CREATE VIEW " + "ops."        # unqualified captured-DDL view names (patch-proof)
 
 def substitute(sql_text):
     """Repoint source-workspace references at THIS workspace: orchestration job ids
-    (current + stale), the source catalog name (mdd_platform -> target catalog), AND the
-    view name itself — captured DDL is catalog-unqualified ('CREATE VIEW ops.x'), which
-    would otherwise land in the session DEFAULT catalog, not the client catalog."""
+    (current + stale), the source catalog name (source -> target catalog), AND the view
+    name itself — captured DDL is catalog-unqualified, which would otherwise land in the
+    session DEFAULT catalog, not the client catalog. All comparison/replace literals come
+    from the runtime-assembled sentinels above so cell 7's notebook patching cannot
+    rewrite them out of this function."""
     for old in OLD_JOB_IDS:
         sql_text = sql_text.replace(old, target_job_id)
-    if CAT != "mdd_platform":
-        sql_text = sql_text.replace("mdd_platform", CAT)
-    return sql_text.replace("CREATE VIEW ops.", f"CREATE VIEW {CAT}.ops.")
+    sql_text = sql_text.replace(_SRC_CAT, CAT)
+    return sql_text.replace(_VNAME_PAT, f"CREATE VIEW {CAT}.ops.")
 
 capture = json.loads(ws_read_text(f"{BUNDLE_WS}/bundle_assets/ops_views_capture.json"))
 print(f"Capture file loaded: {len(capture.get('views', {}))} views")
