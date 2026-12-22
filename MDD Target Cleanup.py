@@ -73,11 +73,17 @@ plan = {"soft": [f"TRUNCATE TABLE {CAT}.{s}.{t}" for s in data_schemas for t in 
         "full": [f"DROP CATALOG {CAT} CASCADE",
                  f"CREATE CATALOG {CAT} + schemas + volumes (skeleton re-bootstrap)"]}
 print(f"== PLAN for mode={mode} ==")
-for step in plan[mode]:
-    print("  ", step)
 if mode == "dry":
+    # mode=dry has no entry in the plan dict — show both destructive plans, touch nothing.
+    # (Fix: the old code indexed plan["dry"] and crashed with KeyError on every dry run.)
+    for m, steps in plan.items():
+        print(f"  -- if mode={m}:")
+        for step in steps:
+            print("    ", step)
     print("\nDRY RUN complete — nothing was changed. Re-run with mode=soft|full and confirm=true to execute.")
 else:
+    for step in plan[mode]:
+        print("  ", step)
     if confirm != "true":
         print(f"\nABORTED: mode={mode} is destructive and requires confirm=true.")
         mode = "dry"
@@ -122,4 +128,5 @@ if mode == "full":
     print("re-copy any landing files you want processed (the smoke test's samples are in the bundle at bundle_assets/landing_samples).")
 
 # COMMAND ----------
+
 

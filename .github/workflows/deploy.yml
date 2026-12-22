@@ -71,16 +71,6 @@ jobs:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
-      - name: Clean target (optional, destructive — drops the client catalog)
-        if: ${{ inputs.clean_before_deploy }}
-        run: |
-          databricks bundle run mdd_target_cleanup -t prod \
-            --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            --var="cleanup_mode=full" --var="cleanup_confirm=true"
-        env:
-          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bundle validate (strict)
         run: databricks bundle validate --strict -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
@@ -91,7 +81,18 @@ jobs:
           databricks bundle deploy -t prod \
             --var="catalog_name=${{ inputs.catalog_name }}" \
             --var="warehouse_name=${{ inputs.warehouse_name }}" \
-            --var="smoke_samples=${{ inputs.smoke_samples && 'on' || 'off' }}"
+            --var="smoke_samples=${{ inputs.smoke_samples && 'on' || 'off' }}" \
+            --var="cleanup_mode=${{ inputs.clean_before_deploy && 'full' || 'dry' }}" \
+            --var="cleanup_confirm=${{ inputs.clean_before_deploy && 'true' || 'false' }}"
+        env:
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      - name: Clean target (optional, destructive — drops the client catalog)
+        # Runs the job deployed ABOVE: cleanup_mode/cleanup_confirm are baked at deploy time
+        # because `bundle run --var` does NOT override a deployed job's task parameters
+        # (that is exactly why the earlier run got mode=dry and KeyError'd in the notebook).
+        if: ${{ inputs.clean_before_deploy }}
+        run: databricks bundle run mdd_target_cleanup -t prod
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
