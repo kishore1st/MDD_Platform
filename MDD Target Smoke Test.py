@@ -238,6 +238,16 @@ else:
 OLD_JOB_IDS = ["736782493336258", "433265226360788"]
 target_job_id = str(job_id_by_name("MDD Pipeline Orchestration Job"))
 
+def sub_target(ddl):
+    """Repoint captured DDL at THIS workspace: orchestration job ids, the source catalog
+    (mdd_platform -> target), AND the view name — captured DDL is catalog-unqualified
+    ('CREATE VIEW ops.x') and would land in the session default catalog otherwise."""
+    for old in OLD_JOB_IDS:
+        ddl = ddl.replace(old, target_job_id)
+    if CAT != "mdd_platform":
+        ddl = ddl.replace("mdd_platform", CAT)
+    return ddl.replace("CREATE VIEW ops.", f"CREATE VIEW {CAT}.ops.")
+
 capture = json.loads(ws_read_text(f"{BUNDLE_WS}/bundle_assets/ops_views_capture.json"))
 existing = {r.table_name for r in spark.sql(
     f"SELECT table_name FROM system.information_schema.tables WHERE table_catalog = '{CAT}' AND table_schema = 'ops'").collect()}
@@ -252,10 +262,8 @@ if pending:
             break
         progress = False
         for name, ddl in list(pending.items()):
-            for old in OLD_JOB_IDS:
-                ddl = ddl.replace(old, target_job_id)
             try:
-                spark.sql(ddl)
+                spark.sql(sub_target(ddl))
                 del pending[name]
                 print(f"  applied {name}")
                 progress = True

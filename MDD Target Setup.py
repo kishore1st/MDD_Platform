@@ -299,12 +299,14 @@ print(f"Target orchestration job id: {target_job_id}")
 
 def substitute(sql_text):
     """Repoint source-workspace references at THIS workspace: orchestration job ids
-    (current + stale) and the source catalog name (mdd_platform -> target catalog)."""
+    (current + stale), the source catalog name (mdd_platform -> target catalog), AND the
+    view name itself — captured DDL is catalog-unqualified ('CREATE VIEW ops.x'), which
+    would otherwise land in the session DEFAULT catalog, not the client catalog."""
     for old in OLD_JOB_IDS:
         sql_text = sql_text.replace(old, target_job_id)
     if CAT != "mdd_platform":
         sql_text = sql_text.replace("mdd_platform", CAT)
-    return sql_text
+    return sql_text.replace("CREATE VIEW ops.", f"CREATE VIEW {CAT}.ops.")
 
 capture = json.loads(ws_read_text(f"{BUNDLE_WS}/bundle_assets/ops_views_capture.json"))
 print(f"Capture file loaded: {len(capture.get('views', {}))} views")
