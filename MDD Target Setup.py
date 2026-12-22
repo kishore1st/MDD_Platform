@@ -94,12 +94,57 @@ def run_job_and_wait(name, timeout_minutes=25):
 # Edition's 1-active-run limit): a child job can never start while THIS run holds
 # the only slot, so run_job_and_wait would deadlock until timeout. run_step gives
 # the child 3 minutes to start; if it never does, the queued run is cancelled and
-# the same notebooks are executed inline via dbutils.notebook.run (no job run needed).
+# the same notebooks are executed inline IN THIS SESSION via exec() — no run of
+# any kind is created. (dbutils.notebook.run is NOT usable here either: notebook
+# workflows submit a job run internally and hit the same active-run limit.)
 NB_ROOT = BUNDLE_WS[len("/Workspace"):] if BUNDLE_WS.startswith("/Workspace") else BUNDLE_WS
 
 def run_notebook_inline(nb_path, timeout_seconds, params):
-    print(f"[inline] {nb_path} (timeout {timeout_seconds}s, params={params})")
-    dbutils.notebook.run(nb_path, timeout_seconds, dict(params))
+    """Execute a notebook's Python source IN THIS SESSION — no job run, no child run.
+    dbutils.notebook.run CANNOT be used on workspaces with a concurrent-active-run
+    limit: notebook workflows submit a job run internally, which dies with
+    REQUEST_LIMIT_EXCEEDED ('There are already 1 active runs (limit: 1)').
+    Instead: download the source, drop # MAGIC lines (markdown), and exec() it here.
+    params are forced through dbutils.widgets.get so the child sees the right values
+    regardless of widget re-registration; dbutils.notebook.exit from the child is
+    intercepted so it cannot terminate this parent run. Child code shares this
+    session's spark/session state; failures propagate as exceptions."""
+    from databricks.sdk.service.workspace import ExportFormat
+    src = w.workspace.download(nb_path, format=ExportFormat.SOURCE).read().decode("utf-8")
+    lines = src.splitlines()
+    def _magic_rest(l):
+        return l[len("# MAGIC"):].strip() if l.startswith("# MAGIC") else ""
+    nonpy = [l for l in lines if _magic_rest(l).startswith("%") and not _magic_rest(l).startswith("%md")]
+    if nonpy:
+        raise RuntimeError(f"{nb_path}: inline exec supports Python/markdown cells only, "
+                           f"found non-Python magic cell: {nonpy[0][:80]}")
+    body = "\n".join(l for l in lines if not l.startswith("# MAGIC"))
+    class _Exit(Exception):
+        pass
+    class _Widgets:
+        def __init__(self, real): self._real = real
+        def get(self, name, *a):
+            if name in (params or {}):
+                return params[name]
+            return self._real.get(name, *a)
+        def __getattr__(self, n): return getattr(self._real, n)
+    class _Notebook:
+        def __init__(self, real): self._real = real
+        def exit(self, v=None): raise _Exit(v)
+        def __getattr__(self, n): return getattr(self._real, n)
+    class _Dbutils:
+        def __init__(self, real):
+            self.widgets = _Widgets(real.widgets)
+            self.notebook = _Notebook(real.notebook)
+        def __getattr__(self, n): return getattr(self._real, n)
+    g = dict(globals())
+    g["dbutils"] = _Dbutils(dbutils)
+    print(f"[inline] exec {nb_path} in-process ({len(body.splitlines())} lines, params={params})")
+    try:
+        exec(compile(body, nb_path, "exec"), g)
+    except _Exit as e:
+        print(f"[inline] {nb_path}: notebook.exit({e.args[0] if e.args else None})")
+    print(f"[inline] finished {nb_path}")
 
 def _inline_config_loader():
     run_notebook_inline(f"{NB_ROOT}/MDD Config Loader", 1800, {"catalog_name": CAT})
