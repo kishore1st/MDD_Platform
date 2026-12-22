@@ -66,6 +66,24 @@ for s in sources:
 print(f"{len(sources)} active sources -> {len(rows)} table rows:")
 for layer, t, _ in rows: print(f"  {layer:15s} {t}")
 
+if not rows:
+    # CLEAN START: zero active sources (or no layer tables yet). An empty UNION list would
+    # render `table_stats AS (\n),` -> PARSE_SYNTAX_ERROR at the lone ')'. Ship the view as
+    # a schema-only placeholder instead; re-run this builder after onboarding sources.
+    # notebook.exit ends job runs here and is intercepted by the inline-exec proxy on
+    # Free-Edition in-process runs, so the sanity-check cell is skipped in both paths.
+    print("0 table rows -> placeholder view (WHERE 1=0); re-run this builder after onboarding sources.")
+    spark.sql(f"""CREATE OR REPLACE VIEW {VIEW_FQN} (
+  source_name, layer, table_name, row_count, file_count, bytes_on_disk, bytes_per_row)
+COMMENT 'Placeholder: no active sources onboarded yet - re-run the v_storage_footprint builder after the first pipeline run.'
+AS SELECT cast(NULL AS string) AS source_name, cast(NULL AS string) AS layer,
+       cast(NULL AS string) AS table_name, cast(NULL AS bigint) AS row_count,
+       cast(NULL AS bigint) AS file_count, cast(NULL AS bigint) AS bytes_on_disk,
+       cast(NULL AS double) AS bytes_per_row
+WHERE 1=0""")
+    print(f"CREATED/REPLACED placeholder {VIEW_FQN}")
+    dbutils.notebook.exit("placeholder created (0 sources)")
+
 table_stats = "\nUNION ALL\n".join(
     f"SELECT '{t.split('.')[-2]}' AS sch_name, '{t.split('.')[-1]}' AS tbl_name, '{t}' AS table_name, "
     f"'{layer}' AS layer, count(*) AS row_count, count(DISTINCT {ts}) AS est_write_events FROM {t}"
@@ -147,4 +165,5 @@ ORDER BY source_name, layer
 # metrics still apply once telemetry lands.
 
 # COMMAND ----------
+
 

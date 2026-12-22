@@ -70,6 +70,43 @@ for c in cfgs:
         usable.append(c)
 print(f"Sources included in view: {[c['source_name'] for c in usable]}")
 
+if not usable:
+    # CLEAN START: zero usable sources. Empty UNION lists render empty CTE bodies
+    # (bronze_files/quarantine_batches/silver_batches) -> PARSE_SYNTAX_ERROR at the lone ')'.
+    # Ship the view as a schema-only placeholder instead; re-run this builder after
+    # onboarding sources. notebook.exit ends job runs here and is intercepted by the
+    # inline-exec proxy on Free-Edition in-process runs.
+    print("0 usable sources -> placeholder view (WHERE 1=0); re-run this builder after onboarding sources.")
+    spark.sql(f"""CREATE OR REPLACE VIEW {VIEW_FQN} (
+  source_name, file_name, batch_id, run_id, run_ts,
+  arrival_ts, bronze_ingest_ts, dq_ts, silver_merge_ts,
+  arrival_to_bronze_seconds, bronze_run_seconds, dq_seconds, silver_merge_seconds,
+  silver_run_seconds, total_lifecycle_seconds,
+  raw_rows, bronze_rows, quarantined_rows, rescued_rows, silver_merged_rows,
+  raw_file_bytes, bronze_bytes_pro_rata, silver_bytes_pro_rata, quarantine_bytes_pro_rata, total_storage_bytes,
+  active_compute_seconds, price_per_dbu, dbus_allocated, cost_usd, cost_source, cost_per_row, cost_per_file,
+  seconds_per_row)
+COMMENT 'Placeholder: no active sources onboarded yet - re-run the v_file_lifecycle_cost builder after the first pipeline run.'
+AS SELECT cast(NULL AS string) AS source_name, cast(NULL AS string) AS file_name,
+       cast(NULL AS bigint) AS batch_id, cast(NULL AS string) AS run_id, cast(NULL AS timestamp) AS run_ts,
+       cast(NULL AS timestamp) AS arrival_ts, cast(NULL AS timestamp) AS bronze_ingest_ts,
+       cast(NULL AS timestamp) AS dq_ts, cast(NULL AS timestamp) AS silver_merge_ts,
+       cast(NULL AS double) AS arrival_to_bronze_seconds, cast(NULL AS double) AS bronze_run_seconds,
+       cast(NULL AS double) AS dq_seconds, cast(NULL AS double) AS silver_merge_seconds,
+       cast(NULL AS double) AS silver_run_seconds, cast(NULL AS double) AS total_lifecycle_seconds,
+       cast(NULL AS bigint) AS raw_rows, cast(NULL AS bigint) AS bronze_rows,
+       cast(NULL AS bigint) AS quarantined_rows, cast(NULL AS bigint) AS rescued_rows,
+       cast(NULL AS bigint) AS silver_merged_rows, cast(NULL AS bigint) AS raw_file_bytes,
+       cast(NULL AS bigint) AS bronze_bytes_pro_rata, cast(NULL AS bigint) AS silver_bytes_pro_rata,
+       cast(NULL AS bigint) AS quarantine_bytes_pro_rata, cast(NULL AS bigint) AS total_storage_bytes,
+       cast(NULL AS double) AS active_compute_seconds, cast(NULL AS double) AS price_per_dbu,
+       cast(NULL AS double) AS dbus_allocated, cast(NULL AS double) AS cost_usd,
+       cast(NULL AS string) AS cost_source, cast(NULL AS double) AS cost_per_row,
+       cast(NULL AS double) AS cost_per_file, cast(NULL AS double) AS seconds_per_row
+WHERE 1=0""")
+    print(f"CREATED/REPLACED placeholder {VIEW_FQN}")
+    dbutils.notebook.exit("placeholder created (0 sources)")
+
 # ---- 3) generated UNION ALL blocks ----
 def blocks(field_sql, layer_key):
     return "\nUNION ALL\n".join(
@@ -268,4 +305,5 @@ GROUP BY source_name ORDER BY source_name
 #   (~1 day lag); 'estimated' before that (active_compute_seconds-based).
 
 # COMMAND ----------
+
 
