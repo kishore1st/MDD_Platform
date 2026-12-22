@@ -156,9 +156,11 @@ resources:
             notebook_path: "../MDD Target Cleanup.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
-              mode: dry
-              confirm: "false"
-      # mode: dry | soft | full — see the notebook documentation cell.
+              mode: ${var.cleanup_mode}
+              confirm: ${var.cleanup_confirm}
+      # mode: dry | soft | full — see the notebook documentation cell. Defaults are safe
+      # (dry/false); override at deploy/run time with --var="cleanup_mode=full"
+      # --var="cleanup_confirm=true" for a destructive clean redeploy.
 
     mdd_target_smoke_test:
       name: MDD Target Smoke Test (one-shot)
@@ -171,5 +173,8 @@ resources:
             notebook_path: "../MDD Target Smoke Test.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              samples: ${var.smoke_samples}
+      # samples: "off" (default; clean deploy) = infra-only verification with ZERO sources;
+      # "on" = copy bundle landing samples, run the pipeline, execute the full 13-check suite.
       # Loads sample landing files, triggers one pipeline run, and verifies
       # run_log success, silver rows, PII masks, ops views, and dashboard dataset SQL.

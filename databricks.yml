@@ -27,6 +27,22 @@ variables:
       Name of the SQL warehouse in the TARGET workspace used by the Ops Dashboard
       and the four MDD alerts. Override with --var="warehouse_name=<name>" or edit here.
     default: Serverless Starter Warehouse
+  cleanup_mode:
+    description: >-
+      Mode for the MDD Target Cleanup job (dry | soft | full). For a destructive clean
+      redeploy pass --var="cleanup_mode=full" --var="cleanup_confirm=true".
+    default: dry
+  cleanup_confirm:
+    description: >-
+      Safety gate for destructive cleanup modes: must be the string "true" to execute
+      soft/full cleanup. Keep "false" for normal deploys.
+    default: "false"
+  smoke_samples:
+    description: >-
+      Smoke test sample-data mode: "off" (default; clean deploy) verifies infrastructure
+      only with ZERO sources onboarded; "on" copies the bundle landing samples and runs
+      the full data pipeline suite (13 checks).
+    default: "off"
   warehouse_id:
     description: Resolved automatically from warehouse_name. Do not set manually.
     lookup:

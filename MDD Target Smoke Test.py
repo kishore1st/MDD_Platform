@@ -28,6 +28,10 @@ w = WorkspaceClient()
 # Catalog: bundle variable (smoke-test job passes catalog_name; default mdd_platform)
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or "mdd_platform"
+# Sample-data mode: "off" (default, clean deploy) = infra-only verification, nothing copied
+# into the client catalog; "on" = copy bundle landing samples + full data pipeline suite.
+dbutils.widgets.text("samples", "off", "sample data mode: on|off (bundle passes ${var.smoke_samples})")
+SAMPLES = dbutils.widgets.get("samples").strip().lower() in ("on", "true", "1")
 # Bundle location: probe known deploy roots (bundle deploy /MDD_DataPlatform,
 # GitHub sync workflows /MDD_DataPlatform/files) so either deploy method works.
 def _bundle_root():
@@ -43,9 +47,13 @@ BUNDLE_WS = _bundle_root()
 print(f"bundle root: {BUNDLE_WS}")
 # Sample sources = whatever the bundle ships under bundle_assets/landing_samples
 # (the reference source; no hardcoded source list).
-SAMPLE_SOURCES = sorted(o.path.split("/")[-1] for o in w.workspace.list(f"{BUNDLE_WS}/bundle_assets/landing_samples"))
-assert SAMPLE_SOURCES, "No landing samples found in the bundle (bundle_assets/landing_samples)"
-print(f"sample sources: {SAMPLE_SOURCES}")
+try:
+    SAMPLE_SOURCES = sorted(o.path.split("/")[-1] for o in w.workspace.list(f"{BUNDLE_WS}/bundle_assets/landing_samples"))
+except Exception:
+    SAMPLE_SOURCES = []
+if SAMPLES and not SAMPLE_SOURCES:
+    raise RuntimeError("samples=on but no landing samples found in the bundle (bundle_assets/landing_samples)")
+print(f"sample sources: {SAMPLE_SOURCES if SAMPLE_SOURCES else 'none (clean deploy, samples=off)'}")
 
 def job_id_by_name(name):
     for j in w.jobs.list():
@@ -199,23 +207,28 @@ print("helpers ready")
 # COMMAND ----------
 
 # DBTITLE 1,Load samples + run pipeline
-# Cell 2 — copy sample landing files into the landing volume, run the pipeline once
-for src in SAMPLE_SOURCES:
-    src_dir = f"{BUNDLE_WS}/bundle_assets/landing_samples/{src}"
-    dst_dir = f"/Volumes/{CAT}/landing/source_files/{src}"
-    for obj in w.workspace.list(src_dir):
-        if (obj.path or "").endswith(".csv"):
-            text = ws_read_text(obj.path)
-            fname = obj.path.split("/")[-1]
-            dbutils.fs.put(f"{dst_dir}/{fname}", text, overwrite=True)
-            print(f"  uploaded {src}/{fname} ({len(text)} bytes)")
+# Cell 2 — sample mode (samples=on): copy bundle landing samples + run the pipeline once.
+# Clean-deploy mode (samples=off, default): NOTHING is copied and no pipeline run is
+# triggered — the client catalog stays empty; the infra-only verification suite runs below.
+if not SAMPLES:
+    print("samples=off (clean deploy): skipping sample copy + pipeline run — infra-only verification.")
+else:
+    for src in SAMPLE_SOURCES:
+        src_dir = f"{BUNDLE_WS}/bundle_assets/landing_samples/{src}"
+        dst_dir = f"/Volumes/{CAT}/landing/source_files/{src}"
+        for obj in w.workspace.list(src_dir):
+            if (obj.path or "").endswith(".csv"):
+                text = ws_read_text(obj.path)
+                fname = obj.path.split("/")[-1]
+                dbutils.fs.put(f"{dst_dir}/{fname}", text, overwrite=True)
+                print(f"  uploaded {src}/{fname} ({len(text)} bytes)")
 
-run_step("MDD Pipeline Orchestration Job", timeout_minutes=30)
-print("pipeline run finished")
-# Rebuild the source-driven ops views now that real data has landed (builders are
-# config-driven, so they include exactly this catalog's sources — never missing).
-run_step("MDD Ops Views Refresh Job", timeout_minutes=20)
-print("ops views refreshed")
+    run_step("MDD Pipeline Orchestration Job", timeout_minutes=30)
+    print("pipeline run finished")
+    # Rebuild the source-driven ops views now that real data has landed (builders are
+    # config-driven, so they include exactly this catalog's sources — never missing).
+    run_step("MDD Ops Views Refresh Job", timeout_minutes=20)
+    print("ops views refreshed")
 
 # COMMAND ----------
 
@@ -313,19 +326,90 @@ def chk_dashboard_runs_over_time():
     assert n > 0, "runs_over_time query returned 0 rows"
     return f"{n} rows"
 
-check("run_log all success", chk_runlog)
-for src in SAMPLE_SOURCES:
-    check(f"silver rows {src}", chk_silver(src))
-check("PII masks (src_001 email)", chk_pii)
-check("ops.v_pipeline_runs", chk_view(f"{CAT}.ops.v_pipeline_runs"))
-check("ops.v_ops_kpi_summary", chk_view(f"{CAT}.ops.v_ops_kpi_summary"))
-check("ops.v_dq_rule_metrics", chk_view(f"{CAT}.ops.v_dq_rule_metrics"))
-check("ops.v_quarantine_detail", chk_view(f"{CAT}.ops.v_quarantine_detail"))
-check("ops.v_storage_footprint", chk_view(f"{CAT}.ops.v_storage_footprint"))
-check("ops.v_file_lifecycle_cost", chk_view(f"{CAT}.ops.v_file_lifecycle_cost"))
-check("mv_pipeline_kpis (MEASURE)", chk_mv_pipeline_kpis)
-check("dashboard dataset: kpi_cards", chk_dashboard_kpi_cards)
-check("dashboard dataset: runs_over_time", chk_dashboard_runs_over_time)
+if SAMPLES:
+    check("run_log all success", chk_runlog)
+    for src in SAMPLE_SOURCES:
+        check(f"silver rows {src}", chk_silver(src))
+    check("PII masks (src_001 email)", chk_pii)
+    check("ops.v_pipeline_runs", chk_view(f"{CAT}.ops.v_pipeline_runs"))
+    check("ops.v_ops_kpi_summary", chk_view(f"{CAT}.ops.v_ops_kpi_summary"))
+    check("ops.v_dq_rule_metrics", chk_view(f"{CAT}.ops.v_dq_rule_metrics"))
+    check("ops.v_quarantine_detail", chk_view(f"{CAT}.ops.v_quarantine_detail"))
+    check("ops.v_storage_footprint", chk_view(f"{CAT}.ops.v_storage_footprint"))
+    check("ops.v_file_lifecycle_cost", chk_view(f"{CAT}.ops.v_file_lifecycle_cost"))
+    check("mv_pipeline_kpis (MEASURE)", chk_mv_pipeline_kpis)
+    check("dashboard dataset: kpi_cards", chk_dashboard_kpi_cards)
+    check("dashboard dataset: runs_over_time", chk_dashboard_runs_over_time)
+else:
+    # INFRA MODE (clean deploy, samples=off): verify the platform shell with ZERO
+    # sources onboarded — nothing data-dependent is checked.
+    def chk_schemas():
+        have = {r.schema_name for r in spark.sql(
+            f"SELECT schema_name FROM {CAT}.information_schema.schemata").collect()}
+        missing = {"audit", "bronze", "config", "landing", "quarantine", "silver", "ops"} - have
+        assert not missing, f"missing schemas: {sorted(missing)}"
+        return "all 7 schemas present"
+    def chk_volumes():
+        have = {r.schema_name + "." + r.volume_name for r in spark.sql(
+            f"SELECT schema_name, volume_name FROM {CAT}.information_schema.volumes").collect()}
+        missing = {"config.config_files", "config.checkpoints", "landing.source_files"} - have
+        assert not missing, f"missing volumes: {sorted(missing)}"
+        return "config + landing volumes present"
+    def chk_control():
+        try:
+            n = spark.sql(f"SELECT count(*) FROM {CAT}.config.pipeline_configs").first()[0]
+            n_active = spark.sql(f"SELECT count(*) FROM {CAT}.config.pipeline_configs WHERE active").first()[0]
+        except Exception:
+            return "control table not created yet (expected on a clean start before any source is onboarded)"
+        return f"control table readable, {n} rows, {n_active} active"
+    def chk_templates():
+        try:
+            n = len([o for o in dbutils.fs.ls(f"/Volumes/{CAT}/config/config_files/templates")
+                     if o.name.endswith((".yaml", ".yml"))])
+        except Exception:
+            n = 0
+        return f"{n} reference YAML templates staged (not loaded)"
+    def chk_jobs():
+        need = ["MDD Pipeline Orchestration Job", "MDD Config Loader Job", "MDD On-Demand Runbook Job",
+                "MDD Schema Evolution Runbook Job", "MDD Platform Maintenance Job", "MDD Ops Views Refresh Job",
+                "MDD Target Setup (one-shot)", "MDD Target Cleanup (mode)", "MDD Target Smoke Test (one-shot)"]
+        missing = [j for j in need if job_id_by_name(j) is None]
+        assert not missing, f"missing jobs: {missing}"
+        return f"all {len(need)} jobs deployed"
+    def chk_runlog_infra():
+        try:
+            bad = spark.sql(f"SELECT count(*) FROM {CAT}.audit.run_log WHERE status <> 'success'").first()[0]
+            n = spark.sql(f"SELECT count(*) FROM {CAT}.audit.run_log").first()[0]
+        except Exception:
+            return "run_log not created yet (expected with 0 sources)"
+        assert bad == 0, f"{bad} failed rows in run_log"
+        return f"{n} run_log rows, 0 failures"
+    def chk_ops_views():
+        have = {r.table_name for r in spark.sql(
+            f"SELECT table_name FROM {CAT}.information_schema.tables WHERE table_schema = 'ops'").collect()}
+        need = {"v_pipeline_runs", "v_ops_kpi_summary", "v_dq_rule_metrics", "v_quarantine_detail",
+                "v_storage_footprint", "v_file_lifecycle_cost",
+                "mv_pipeline_kpis", "mv_data_quality_kpis", "mv_governance_kpis"}
+        missing = need - have
+        assert not missing, f"missing ops views/metric views: {sorted(missing)}"
+        return f"all {len(need)} ops views/metric views present"
+    def chk_skills():
+        missing = []
+        for s in ("mdd-lakehouse-framework", "mdd-greenfield-deploy"):
+            try:
+                next(iter(w.workspace.list(f"/Workspace/.assistant/skills/{s}")))
+            except Exception:
+                missing.append(s)
+        assert not missing, f"agent skills not attached: {missing}"
+        return "agent skills attached (mdd-lakehouse-framework, mdd-greenfield-deploy)"
+    check("schemas skeleton", chk_schemas)
+    check("volumes", chk_volumes)
+    check("control table", chk_control)
+    check("reference templates staged", chk_templates)
+    check("jobs deployed", chk_jobs)
+    check("run_log clean", chk_runlog_infra)
+    check("ops views + metric views", chk_ops_views)
+    check("agent skills attached", chk_skills)
 
 print("\n================ SMOKE TEST SUMMARY ================")
 failed = 0

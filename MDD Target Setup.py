@@ -243,27 +243,36 @@ print("helpers ready")
 # COMMAND ----------
 
 # DBTITLE 1,Load configs + run config loader
-# Cell 3 — load the YAML configs into the config volume, then run the Config Loader job.
-# YAML contents carry the source catalog (mdd_platform) in source_path/target_table —
-# substitute the target catalog into every YAML before it lands in the config volume.
+# Cell 3 — CLEAN START: the bundle's YAMLs are reference TEMPLATES, not preloaded sources.
+# They are staged (catalog-substituted) into /Volumes/{CAT}/config/config_files/templates
+# and NEVER loaded into the control table (the loader scans only top-level *.yaml), so a
+# fresh deploy ships ZERO datasets/files. To onboard a real source later: copy a template
+# YAML from .../config/config_files/templates up into .../config/config_files, land files
+# under /Volumes/{CAT}/landing/source_files/<source_name>, then run the
+# 'MDD Config Loader Job' + 'MDD Pipeline Orchestration Job' (the hourly orchestration's
+# sync_configs task also picks up new top-level YAMLs automatically).
 def subst_catalog(text):
     return text if CAT == "mdd_platform" else text.replace("mdd_platform", CAT)
 
 copied = copy_ws_dir_to_volume(f"{BUNDLE_WS}/bundle_configs",
-                                f"/Volumes/{CAT}/config/config_files", text_fn=subst_catalog)
-print(f"Copied {len(copied)} config files:")
+                                f"/Volumes/{CAT}/config/config_files/templates", text_fn=subst_catalog)
+print(f"Staged {len(copied)} reference YAML templates in {CAT}.config.config_files/templates (NOT loaded):")
 for rel, n in copied:
     print(f"  {rel} ({n} bytes)")
 if not copied:
-    raise RuntimeError("No config YAMLs found in bundle_configs — was the bundle fully exported/deployed?")
+    print("No template YAMLs in bundle_configs — continuing (clean start, zero templates).")
 
+# The loader also CREATEs the control table, so always run it — with an empty config
+# volume it simply merges nothing (ls loop + idempotent MERGE handle the empty case).
 run_step("MDD Config Loader Job")
 
 active = spark.sql(f"SELECT source_name, active FROM {CAT}.config.pipeline_configs ORDER BY 1")
 active.show(50, truncate=False)
 n_active = spark.sql(f"SELECT count(*) FROM {CAT}.config.pipeline_configs WHERE active").first()[0]
 print(f"Active sources in control table: {n_active}")
-assert n_active > 0, "Control table is empty — config loader did not load anything."
+if n_active == 0:
+    print("CLEAN START OK: 0 active sources — nothing preloaded. Onboard sources via the "
+          "templates folder (see the note at the top of this cell).")
 
 # COMMAND ----------
 

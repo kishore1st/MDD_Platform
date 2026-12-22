@@ -21,6 +21,16 @@ on:
         required: false
         default: false
         type: boolean
+      clean_before_deploy:
+        description: "DESTRUCTIVE: run MDD Target Cleanup (mode=full) before deploy — drops the catalog CASCADE and re-creates an empty skeleton (one-click clean redeploy)"
+        required: false
+        default: false
+        type: boolean
+      smoke_samples:
+        description: "Run the smoke test with bundled sample data (full 13-check pipeline suite). Leave OFF for a clean deploy: smoke verifies infrastructure only."
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   deploy:
@@ -61,6 +71,16 @@ jobs:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      - name: Clean target (optional, destructive — drops the client catalog)
+        if: ${{ inputs.clean_before_deploy }}
+        run: |
+          databricks bundle run mdd_target_cleanup -t prod \
+            --var="catalog_name=${{ inputs.catalog_name }}" \
+            --var="warehouse_name=${{ inputs.warehouse_name }}" \
+            --var="cleanup_mode=full" --var="cleanup_confirm=true"
+        env:
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       - name: Bundle validate (strict)
         run: databricks bundle validate --strict -t prod --var="catalog_name=${{ inputs.catalog_name }}" --var="warehouse_name=${{ inputs.warehouse_name }}"
         env:
@@ -70,7 +90,8 @@ jobs:
         run: |
           databricks bundle deploy -t prod \
             --var="catalog_name=${{ inputs.catalog_name }}" \
-            --var="warehouse_name=${{ inputs.warehouse_name }}"
+            --var="warehouse_name=${{ inputs.warehouse_name }}" \
+            --var="smoke_samples=${{ inputs.smoke_samples && 'on' || 'off' }}"
         env:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
