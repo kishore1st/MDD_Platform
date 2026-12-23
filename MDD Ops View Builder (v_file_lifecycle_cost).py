@@ -10,7 +10,7 @@
 # MAGIC **How it scales:**
 # MAGIC - Landing inventory comes from a single `read_files` scan of the landing volume root — new source folders are discovered automatically.
 # MAGIC - Bronze/silver/quarantine UNION blocks are generated from `pipeline_configs` (respects custom `bronze.target_table` / `silver.target_table`, including SCD2 `_history` handling) with an existence guard that skips sources whose tables don't exist yet.
-# MAGIC - Storage sizes come from `mdd_platform.ops.v_storage_footprint` (**build order: run the *MDD Ops View Builder (v_storage_footprint)* notebook first** — this view depends on it); costs from `system.billing.usage` (orchestration job) with `system.billing.list_prices` fallback estimation.
+# MAGIC - Storage sizes come from `mdd_platform.ops.v_storage_footprint` (**build order: run the *MDD Ops View Builder (v_storage_footprint)* notebook first** — this view depends on it); costs from `ops.sys_billing_usage` (daily snapshot of system.billing.usage, orchestration job) with `ops.sys_list_prices` fallback estimation.
 # MAGIC
 # MAGIC Run cells top-to-bottom.
 
@@ -126,14 +126,14 @@ COMMENT = (
  "silver merge - documented assumption). silver_merge_seconds = first silver _merged_ts - quarantine write ts. "
  "total_lifecycle_seconds = first _merged_ts - file mtime (end-to-end). Compute time for costing uses "
  "audit.run_log bronze/silver-layer run durations allocated pro-rata by raw row share within each run "
- "(bronze_run_seconds, silver_run_seconds). COST PRO-RATION: DBU cost is taken from system.billing.usage for "
+ "(bronze_run_seconds, silver_run_seconds). COST PRO-RATION: DBU cost is taken from ops.sys_billing_usage (daily snapshot of system.billing.usage) for "
  f"orchestration job {ORCH_JOB_ID} when telemetry has landed (about 1 day lag) and allocated to files pro-rata "
  "by raw rows; until then it is ESTIMATED as active_compute_seconds / 3600 x 1.0 DBU per active compute-hour "
  "(assumed single-worker serverless jobs execution) x the serverless jobs DBU list price from "
- "system.billing.list_prices (cost_source marks the basis). STORAGE: raw_file_bytes exact from the landing "
+ "ops.sys_list_prices (daily snapshot of system.billing.list_prices; cost_source marks the basis). STORAGE: raw_file_bytes exact from the landing "
  f"volume; bronze/silver/quarantine bytes are pro-rata shares (by rows) of the per-layer table sizes from "
- f"{STORAGE_VIEW} (silver layer includes SCD2 _history bytes; that view sources system.storage.table_metrics_history "
- "latest daily snapshots - run its builder BEFORE this one). Silver row attribution is pro-rata by raw rows "
+ f"{STORAGE_VIEW} (silver layer includes SCD2 _history bytes; that view sources ops.sys_table_metrics (daily snapshots of system.storage.table_metrics_history; "
+ "run its builder BEFORE this one). Silver row attribution is pro-rata by raw rows "
  "when multiple files share one microbatch (documented)."
 )
 
@@ -243,11 +243,11 @@ f5 AS (
 ),
 job_usage AS (
   SELECT sum(usage_quantity) AS actual_dbus
-  FROM system.billing.usage WHERE usage_metadata.job_id = '{ORCH_JOB_ID}'
+  FROM {CAT}.ops.sys_billing_usage WHERE usage_metadata.job_id = '{ORCH_JOB_ID}'
 ),
 price AS (
   SELECT min(pricing.default) AS price_per_dbu
-  FROM system.billing.list_prices WHERE sku_name LIKE '%JOBS_SERVERLESS%' AND price_end_time IS NULL
+  FROM {CAT}.ops.sys_list_prices WHERE sku_name LIKE '%JOBS_SERVERLESS%' AND price_end_time IS NULL
 ),
 grand AS (SELECT sum(raw_rows) AS total_raw_rows FROM f5)
 SELECT
@@ -301,7 +301,7 @@ GROUP BY source_name ORDER BY source_name
 # Notes for interpretation:
 # - raw_total/silver_total/quar_total should match the physical bronze/silver/quarantine table counts,
 #   EXCEPT rows attributed to landing files that have since been deleted (view grain = files in landing).
-# - cost_basis = 'billing_usage' once system.billing.usage telemetry for the orchestration job has landed
+# - cost_basis = 'billing_usage' once ops.sys_billing_usage (system.billing.usage snapshot) telemetry for the orchestration job has landed
 #   (~1 day lag); 'estimated' before that (active_compute_seconds-based).
 
 # COMMAND ----------

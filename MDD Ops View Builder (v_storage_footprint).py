@@ -10,7 +10,7 @@
 # MAGIC **How it scales:**
 # MAGIC - Table rows are generated from `pipeline_configs` per source and layer, with an existence guard (missing tables are skipped, SCD2 `_history` tables are auto-detected and labeled `silver_history`).
 # MAGIC - Landing stats come from a single `read_files` scan of the landing volume root — new source folders are discovered automatically.
-# MAGIC - `bytes_on_disk` / `file_count` are exact from `system.storage.table_metrics_history` (latest daily snapshot) with documented fallback estimates until telemetry lands.
+# MAGIC - `bytes_on_disk` / `file_count` are exact from `ops.sys_table_metrics` (daily snapshot of `system.storage.table_metrics_history`, refreshed by the MDD System Metrics Snapshot Job at 02:30 UTC) with documented fallback estimates until telemetry lands.
 # MAGIC
 # MAGIC Run cells top-to-bottom. Companion builder: *MDD Ops View Builder (v_file_lifecycle_cost)*.
 
@@ -94,7 +94,7 @@ COMMENT = (
  f"landing files. CONFIG-DRIVEN: generated from active sources in {CAT}.config.pipeline_configs - re-run "
  "the builder notebook to include new sources (tables must exist; landing source folders are auto-discovered by "
  "the root scan). row_count is exact (count(*)). bytes_on_disk and file_count are EXACT from "
- "system.storage.table_metrics_history (latest daily snapshot, active_bytes; newly created tables first appear "
+ "ops.sys_table_metrics (daily snapshot of system.storage.table_metrics_history, active_bytes; newly created tables first appear "
  "there the day after creation) falling back to ESTIMATES until telemetry lands: bytes estimated as row_count x "
  "raw bytes-per-row measured from the source landing CSVs (documented approximation, plus/minus 2x vs Parquet "
  "on disk); file_count estimated as distinct write events (bronze _ingest_ts / silver _merged_ts / quarantine "
@@ -108,7 +108,7 @@ COMMENT '{COMMENT.replace(chr(39), chr(39)*2)}'
 AS WITH metrics AS (
   SELECT schema_name, table_name, active_bytes, active_files,
          row_number() OVER (PARTITION BY schema_name, table_name ORDER BY snapshot_date DESC) AS rn
-  FROM system.storage.table_metrics_history WHERE catalog_name = '{CAT}'
+  FROM {CAT}.ops.sys_table_metrics WHERE catalog_name = '{CAT}'
 ),
 landing_stats AS (
   SELECT source_name, count(*) AS file_count, sum(file_bytes) AS bytes, sum(rws) AS rws
@@ -157,7 +157,7 @@ ORDER BY source_name, layer
 
 # Expected shape: one row per managed table (bronze/silver/silver_history/quarantine per active source)
 # + one 'landing' row per discovered source folder. row_count is exact (compare with count(*) on any table);
-# bytes_on_disk/file_count are exact from system.storage.table_metrics_history latest snapshot once daily
+# bytes_on_disk/file_count are exact from ops.sys_table_metrics (system.storage.table_metrics_history snapshot) once daily
 # telemetry has landed (day after table creation); before that they fall back to documented estimates.
 #
 # Known wrinkle: sources whose landing files were deleted after ingestion still show their managed-table rows
