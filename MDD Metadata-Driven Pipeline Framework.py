@@ -238,6 +238,12 @@ def col_type(c):
     return f"VARCHAR({int(c['length'])})" if (t == "STRING" and c.get("length")) else t
 
 def col_cast(c):
+    if (c.get("format") or "").strip() and (c.get("type") or "").lower() == "date":
+        # Non-ISO source dates (e.g. d/M/yyyy): parse with the declared pattern instead of
+        # plain cast, which errors on them. try_to_date yields NULL for unparsable values
+        # (e.g. 'NA', '') — clean NULLs in silver rather than a crashed MERGE. Use lenient
+        # pattern letters (d/M, not dd/MM) so single-digit days/months also parse.
+        return f"cast(try_to_date(`{c['name']}`, {_q(c['format'])}) as {col_type(c)}) as `{c['name']}`"
     return f"cast(`{c['name']}` as {col_type(c)}) as `{c['name']}`"
 
 def process_silver(cfg, run_id):
@@ -411,4 +417,5 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
 
 # COMMAND ----------
+
 

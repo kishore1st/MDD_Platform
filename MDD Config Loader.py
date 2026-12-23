@@ -129,7 +129,8 @@ def quarantine_target(cfg):
 # Masking functions live in mdd_platform.config; extend MASK_FN mapping as needed.
 # Governed tag policy on 'pii' key allows only: email, ssn, password, Account, phone.
 MASK_FN = {"email": "mask_email", "phone": "mask_phone", "name": "mask_name",
-           "street_address": "mask_full", "financial": "mask_full"}
+           "street_address": "mask_full", "financial": "mask_full",
+           "unique_identifier": "mask_full", "date_of_birth": "mask_dob"}
 GOVERNED_PII_ALLOWED = {"email", "phone"}
 
 spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_email(v STRING)
@@ -142,6 +143,11 @@ spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_name(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL ELSE CONCAT(LEFT(v,1),'***') END""")
 spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_full(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL ELSE '***MASKED***' END""")
+
+# Date-of-birth masking: returns a fixed sentinel date so the function is type-safe
+# for DATE columns (string-returning masks cannot be applied to a DATE column).
+spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_dob(v DATE)
+  RETURNS DATE RETURN CASE WHEN v IS NULL THEN NULL ELSE DATE '1900-01-01' END""")
 
 def silver_pii_targets(cfg):
     """Silver-facing targets for PII masking: current-state table + SCD2 history table when enabled.
