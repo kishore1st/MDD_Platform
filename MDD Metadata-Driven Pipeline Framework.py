@@ -148,14 +148,34 @@ DELIM_CANDIDATES = [",", "|", ";", "\t"]
 
 def sniff_delimiter(path):
     """Pick the delimiter from the file's header line - column names never contain data
-    delimiters, so counting the header alone can't be fooled by values like 'Doe, John'."""
+    delimiters, so counting the header alone can't be fooled by values like 'Doe, John'.
+    Also detects a TRAILING delimiter (vendor exports often end every line with the
+    delimiter -> one extra empty token that would otherwise flag every row as rescued);
+    returns (delimiter, trailing_bool)."""
     try:
         header = dbutils.fs.head(path, 4096).splitlines()[0]
     except Exception:
-        return ","
+        return ",", False
     counts = {d: header.count(d) for d in DELIM_CANDIDATES}
     d, n = max(counts.items(), key=lambda kv: kv[1])
-    return d if n > 0 else ","
+    if n == 0:
+        return ",", False
+    return d, header.rstrip().endswith(d)
+
+def landing_files(dir_path):
+    """List non-directory files under a landing path. On serverless, dbutils FileInfo
+    exposes isDir as a METHOD (the bound-method object is always truthy, so
+    `not f.isDir` silently drops every file) and ls paths carry a dbfs: prefix while
+    bronze _source_file provenance uses /Volumes/... - normalize both."""
+    out = []
+    for f in dbutils.fs.ls(dir_path):
+        is_dir = getattr(f, "isDir", False)
+        if callable(is_dir):
+            is_dir = is_dir()
+        path = f.path[5:] if f.path.startswith("dbfs:") else f.path
+        if not bool(is_dir) and not path.endswith("/"):
+            out.append({"path": path, "modificationTime": f.modificationTime})
+    return out
 
 def ingest_bronze_auto(cfg, run_id):
     """delimiter: 'auto' - per-file delimiter detection (business may deliver comma- OR
@@ -171,24 +191,33 @@ def ingest_bronze_auto(cfg, run_id):
     schema = StructType([StructField(c["name"], StringType()) for c in cfg["columns"]]
                         + [StructField("_rescued_data", StringType())])
     seen = {r["_source_file"] for r in spark.table(tbl).select("_source_file").distinct().collect()}
-    new_files = [f for f in dbutils.fs.ls(cfg["source_path"]) if not f.isDir and f.path not in seen]
+    new_files = [f for f in landing_files(cfg["source_path"]) if f["path"] not in seen]
     if not new_files:
         return
     opts = dict(cfg.get("options") or {})
     opts.pop("delimiter", None)
     frames = []
     for f in new_files:
-        d = sniff_delimiter(f.path)
-        reader = (spark.read.format("csv").schema(schema)
+        d, trailing = sniff_delimiter(f["path"])
+        parse_schema = schema
+        if trailing:
+            # temporary extra field absorbs the trailing token so rows are not flagged
+            parse_schema = StructType(schema.fields[:-1]
+                                      + [StructField("_trailing_pad", StringType()),
+                                         StructField("_rescued_data", StringType())])
+        reader = (spark.read.format("csv").schema(parse_schema)
                   .option("mode", "PERMISSIVE")
                   .option("columnNameOfCorruptRecord", "_rescued_data")
                   .option("header", "true")
                   .option("delimiter", d))
         for k, v in opts.items():
             reader = reader.option(k, v)
-        frames.append(reader.load(f.path)
-                      .withColumn("_source_file", F.lit(f.path))
-                      .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f.modificationTime / 1000.0))))
+        fdf = reader.load(f["path"])
+        if trailing:
+            fdf = fdf.drop("_trailing_pad")
+        frames.append(fdf
+                      .withColumn("_source_file", F.lit(f["path"]))
+                      .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f["modificationTime"] / 1000.0))))
     bdf = frames[0]
     for fr in frames[1:]:
         bdf = bdf.unionByName(fr)
@@ -490,7 +519,7 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Config reloads preserve `active`:** the Config Loader's `load_configs()` refreshes config content but never flips the `active` flag on reload — deactivate a source via the control table (`UPDATE mdd_platform.config.pipeline_configs SET active=false WHERE source_name=...`), not by removing its YAML. Genuinely new YAMLs still start active on first load.
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
 * **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
-* **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields).
+* **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields). Vendor trailing delimiters (every line ending with the delimiter, e.g. pipe exports) are detected per file and absorbed via a temporary `_trailing_pad` field, so such files parse clean without rescue flags.
 
 # COMMAND ----------
 
