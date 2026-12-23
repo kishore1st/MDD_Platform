@@ -4,35 +4,35 @@
       "name": "kpi_cards",
       "displayName": "kpi_cards",
       "queryLines": [
-        "SELECT active_sources, concat(round(pipeline_success_rate_pct, 1), '%') AS pipeline_success_rate, total_rows_processed, total_rows_quarantined, total_rows_rescued, failing_rules, pii_governance_gaps, sources_with_late_arrivals, stale_or_critical_sources FROM mdd_platform.ops.v_ops_kpi_summary\n"
+        "SELECT active_sources, concat(round(pipeline_success_rate_pct, 1), '%') AS pipeline_success_rate, total_rows_processed, total_rows_quarantined, total_rows_rescued, failing_rules, pii_governance_gaps, sources_with_late_arrivals, stale_or_critical_sources FROM vulcan_mdd.ops.v_ops_kpi_summary\n"
       ]
     },
     {
       "name": "run_status_mix",
       "displayName": "run_status_mix",
       "queryLines": [
-        "SELECT `Run Status` AS run_status, MEASURE(`Total Runs`) AS total_runs FROM mdd_platform.ops.mv_pipeline_kpis GROUP BY `Run Status`\n"
+        "SELECT `Run Status` AS run_status, MEASURE(`Total Runs`) AS total_runs FROM vulcan_mdd.ops.mv_pipeline_kpis GROUP BY `Run Status`\n"
       ]
     },
     {
       "name": "runs_over_time",
       "displayName": "runs_over_time",
       "queryLines": [
-        "SELECT date_trunc('hour', start_ts) AS run_hour, status AS run_status, count(*) AS runs FROM mdd_platform.ops.v_pipeline_runs GROUP BY 1, 2 ORDER BY 1\n"
+        "SELECT date_trunc('hour', start_ts) AS run_hour, status AS run_status, count(*) AS runs FROM vulcan_mdd.ops.v_pipeline_runs GROUP BY 1, 2 ORDER BY 1\n"
       ]
     },
     {
       "name": "run_health",
       "displayName": "run_health",
       "queryLines": [
-        "SELECT source_name, total_runs, successful_runs, failed_runs, remediated_runs, success_rate_pct, last_run_ts, avg_duration_seconds, total_rows_read, total_rows_merged, total_rows_quarantined, total_rows_rescued FROM mdd_platform.ops.v_run_health ORDER BY source_name\n"
+        "SELECT source_name, total_runs, successful_runs, failed_runs, remediated_runs, success_rate_pct, last_run_ts, avg_duration_seconds, total_rows_read, total_rows_merged, total_rows_quarantined, total_rows_rescued FROM vulcan_mdd.ops.v_run_health ORDER BY source_name\n"
       ]
     },
     {
       "name": "pipeline_runs_detail",
       "displayName": "pipeline_runs_detail",
       "queryLines": [
-        "SELECT start_ts, source_name, layer, status, rows_read, rows_written, rows_merged, rows_quarantined, rows_rescued, duration_seconds, error_message FROM mdd_platform.ops.v_pipeline_runs WHERE date(start_ts) BETWEEN :param_start_ts AND :param_end_ts AND (:param_source = 'All' OR source_name = :param_source) ORDER BY start_ts DESC\n"
+        "SELECT start_ts, source_name, layer, status, rows_read, rows_written, rows_merged, rows_quarantined, rows_rescued, duration_seconds, error_message FROM vulcan_mdd.ops.v_pipeline_runs WHERE date(start_ts) BETWEEN :param_start_ts AND :param_end_ts AND (:param_source = 'All' OR source_name = :param_source) ORDER BY start_ts DESC\n"
       ],
       "parameters": [
         {
@@ -86,42 +86,42 @@
       "name": "job_runs",
       "displayName": "job_runs",
       "queryLines": [
-        "SELECT run_id, trigger_type, result_state, run_origin, execution_delay_seconds, delay_status, setup_duration_seconds, queue_duration_seconds, run_duration_seconds, execution_duration_seconds, cleanup_duration_seconds, period_start_time, period_end_time FROM mdd_platform.ops.v_job_runs\n"
+        "SELECT run_id, trigger_type, result_state, run_origin, execution_delay_seconds, delay_status, setup_duration_seconds, queue_duration_seconds, run_duration_seconds, execution_duration_seconds, cleanup_duration_seconds, period_start_time, period_end_time FROM vulcan_mdd.ops.v_job_runs\n"
       ]
     },
     {
       "name": "task_runs",
       "displayName": "task_runs",
       "queryLines": [
-        "SELECT run_id, task_key, result_state, termination_code, period_start_time, period_end_time, setup_duration_seconds, execution_duration_seconds, cleanup_duration_seconds FROM mdd_platform.ops.v_task_runs\n"
+        "SELECT run_id, task_key, result_state, termination_code, period_start_time, period_end_time, setup_duration_seconds, execution_duration_seconds, cleanup_duration_seconds FROM vulcan_mdd.ops.v_task_runs\n"
       ]
     },
     {
       "name": "dq_by_rule",
       "displayName": "dq_by_rule",
       "queryLines": [
-        "SELECT rule_name, source_name, failed_rows, failure_rate_pct, rule_status FROM mdd_platform.ops.v_dq_rule_metrics ORDER BY failed_rows DESC\n"
+        "SELECT rule_name, source_name, failed_rows, failure_rate_pct, rule_status FROM vulcan_mdd.ops.v_dq_rule_metrics ORDER BY failed_rows DESC\n"
       ]
     },
     {
       "name": "dq_rule_metrics",
       "displayName": "dq_rule_metrics",
       "queryLines": [
-        "SELECT source_name, rule_name, rule_status, passed_rows, failed_rows, failure_rate_pct, last_evaluated_ts FROM mdd_platform.ops.v_dq_rule_metrics ORDER BY source_name, rule_name\n"
+        "SELECT source_name, rule_name, rule_status, passed_rows, failed_rows, failure_rate_pct, last_evaluated_ts FROM vulcan_mdd.ops.v_dq_rule_metrics ORDER BY source_name, rule_name\n"
       ]
     },
     {
       "name": "quarantine_summary",
       "displayName": "quarantine_summary",
       "queryLines": [
-        "SELECT source_name, quarantined_records, quarantine_rows, distinct_failed_rules, oldest_age_hours, rows_beyond_24h_sla, aging_status FROM mdd_platform.ops.v_quarantine_summary ORDER BY source_name\n"
+        "SELECT source_name, quarantined_records, quarantine_rows, distinct_failed_rules, oldest_age_hours, rows_beyond_24h_sla, aging_status FROM vulcan_mdd.ops.v_quarantine_summary ORDER BY source_name\n"
       ]
     },
     {
       "name": "quarantine_detail",
       "displayName": "quarantine_detail",
       "queryLines": [
-        "SELECT source_name, record_key, failed_rule, quarantine_age_hours, _batch_id, _quarantine_ts FROM mdd_platform.ops.v_quarantine_detail WHERE (:param_source = 'All' OR source_name = :param_source) ORDER BY _quarantine_ts DESC\n"
+        "SELECT source_name, record_key, failed_rule, quarantine_age_hours, _batch_id, _quarantine_ts FROM vulcan_mdd.ops.v_quarantine_detail WHERE (:param_source = 'All' OR source_name = :param_source) ORDER BY _quarantine_ts DESC\n"
       ],
       "parameters": [
         {
@@ -145,42 +145,42 @@
       "name": "rescued_by_column",
       "displayName": "rescued_by_column",
       "queryLines": [
-        "SELECT drift_column, count(*) AS rescued_values FROM mdd_platform.ops.v_rescued_data GROUP BY 1 ORDER BY 2 DESC\n"
+        "SELECT drift_column, count(*) AS rescued_values FROM vulcan_mdd.ops.v_rescued_data GROUP BY 1 ORDER BY 2 DESC\n"
       ]
     },
     {
       "name": "rescued_by_batch",
       "displayName": "rescued_by_batch",
       "queryLines": [
-        "SELECT _batch_id, count(*) AS rescued_values FROM mdd_platform.ops.v_rescued_data GROUP BY 1 ORDER BY 1\n"
+        "SELECT _batch_id, count(*) AS rescued_values FROM vulcan_mdd.ops.v_rescued_data GROUP BY 1 ORDER BY 1\n"
       ]
     },
     {
       "name": "rescued_summary",
       "displayName": "rescued_summary",
       "queryLines": [
-        "SELECT source_name, rescued_files, distinct_drift_columns, affected_batches, rescued_values, latest_rescue_ts FROM mdd_platform.ops.v_rescued_summary ORDER BY source_name\n"
+        "SELECT source_name, rescued_files, distinct_drift_columns, affected_batches, rescued_values, latest_rescue_ts FROM vulcan_mdd.ops.v_rescued_summary ORDER BY source_name\n"
       ]
     },
     {
       "name": "governance_mix",
       "displayName": "governance_mix",
       "queryLines": [
-        "SELECT `Governance Status` AS governance_status, MEASURE(`PII Columns`) AS pii_columns FROM mdd_platform.ops.mv_governance_kpis GROUP BY `Governance Status`\n"
+        "SELECT `Governance Status` AS governance_status, MEASURE(`PII Columns`) AS pii_columns FROM vulcan_mdd.ops.mv_governance_kpis GROUP BY `Governance Status`\n"
       ]
     },
     {
       "name": "pii_coverage",
       "displayName": "pii_coverage",
       "queryLines": [
-        "SELECT table_name, column_name, declared_pii_type, governed_pii_tag, pii_type_tag, sensitivity_tag, mask_name, governance_status FROM mdd_platform.ops.v_pii_coverage ORDER BY table_name, column_name\n"
+        "SELECT table_name, column_name, declared_pii_type, governed_pii_tag, pii_type_tag, sensitivity_tag, mask_name, governance_status FROM vulcan_mdd.ops.v_pii_coverage ORDER BY table_name, column_name\n"
       ]
     },
     {
       "name": "pii_access_recent",
       "displayName": "pii_access_recent",
       "queryLines": [
-        "SELECT event_time, accessed_by, service_name, action_name, object_name, response_status, CASE WHEN lower(object_name) LIKE '%silver%' THEN 'silver (masked PII)' ELSE 'other' END AS access_target FROM mdd_platform.ops.v_pii_access_list WHERE date(event_time) BETWEEN :param_start_ts AND :param_end_ts ORDER BY event_time DESC LIMIT 200\n"
+        "SELECT event_time, accessed_by, service_name, action_name, object_name, response_status, CASE WHEN lower(object_name) LIKE '%silver%' THEN 'silver (masked PII)' ELSE 'other' END AS access_target FROM vulcan_mdd.ops.v_pii_access_list WHERE date(event_time) BETWEEN :param_start_ts AND :param_end_ts ORDER BY event_time DESC LIMIT 200\n"
       ],
       "parameters": [
         {
@@ -219,42 +219,42 @@
       "name": "notifications",
       "displayName": "notifications",
       "queryLines": [
-        "SELECT job_name, trigger_type, paused, email_notification_targets, webhook_notification_targets, notification_config_status FROM mdd_platform.ops.v_notifications\n"
+        "SELECT job_name, trigger_type, paused, email_notification_targets, webhook_notification_targets, notification_config_status FROM vulcan_mdd.ops.v_notifications\n"
       ]
     },
     {
       "name": "spark_performance",
       "displayName": "spark_performance",
       "queryLines": [
-        "SELECT start_time, executed_by, execution_status, statement_type, performance_flag, total_duration_ms, execution_duration_ms, waiting_for_compute_duration_ms, read_partitions, pruned_files, statement_snippet FROM mdd_platform.ops.v_spark_performance ORDER BY start_time DESC\n"
+        "SELECT start_time, executed_by, execution_status, statement_type, performance_flag, total_duration_ms, execution_duration_ms, waiting_for_compute_duration_ms, read_partitions, pruned_files, statement_snippet FROM vulcan_mdd.ops.v_spark_performance ORDER BY start_time DESC\n"
       ]
     },
     {
       "name": "late_arrivals",
       "displayName": "late_arrivals",
       "queryLines": [
-        "SELECT source_name, rows_ingested, late_rows, avg_arrival_lag_minutes, max_arrival_lag_minutes FROM mdd_platform.ops.v_late_arrivals ORDER BY source_name\n"
+        "SELECT source_name, rows_ingested, late_rows, avg_arrival_lag_minutes, max_arrival_lag_minutes FROM vulcan_mdd.ops.v_late_arrivals ORDER BY source_name\n"
       ]
     },
     {
       "name": "freshness_sla",
       "displayName": "freshness_sla",
       "queryLines": [
-        "SELECT source_name, freshness_status, bronze_age_hours, silver_age_hours, last_bronze_ingest, last_silver_merge FROM mdd_platform.ops.v_freshness_sla ORDER BY source_name\n"
+        "SELECT source_name, freshness_status, bronze_age_hours, silver_age_hours, last_bronze_ingest, last_silver_merge FROM vulcan_mdd.ops.v_freshness_sla ORDER BY source_name\n"
       ]
     },
     {
       "name": "job_cost",
       "displayName": "job_cost",
       "queryLines": [
-        "SELECT usage_date, sku_name, dbus FROM mdd_platform.ops.v_job_cost ORDER BY usage_date\n"
+        "SELECT usage_date, sku_name, dbus FROM vulcan_mdd.ops.v_job_cost ORDER BY usage_date\n"
       ]
     },
     {
       "name": "select_source",
       "displayName": "select_source",
       "queryLines": [
-        "SELECT 'All' AS source_name UNION ALL SELECT DISTINCT source_name FROM mdd_platform.ops.v_run_health\n"
+        "SELECT 'All' AS source_name UNION ALL SELECT DISTINCT source_name FROM vulcan_mdd.ops.v_run_health\n"
       ]
     },
     {
@@ -273,7 +273,7 @@
         "  files_processed,\n",
         "  total_rows_processed\n",
         "FROM\n",
-        "  mdd_platform.ops.v_lifecycle_cost_kpis\n",
+        "  vulcan_mdd.ops.v_lifecycle_cost_kpis\n",
         "ORDER BY\n",
         "  source_name"
       ]
@@ -291,7 +291,7 @@
         "  cost_per_1k_rows,\n",
         "  avg_stage_latency_seconds\n",
         "FROM\n",
-        "  mdd_platform.ops.v_stage_cost_summary\n",
+        "  vulcan_mdd.ops.v_stage_cost_summary\n",
         "ORDER BY\n",
         "  source_name,\n",
         "  layer"
@@ -322,7 +322,7 @@
         "  cost_usd,\n",
         "  cost_source\n",
         "FROM\n",
-        "  mdd_platform.ops.v_file_lifecycle_cost\n",
+        "  vulcan_mdd.ops.v_file_lifecycle_cost\n",
         "ORDER BY\n",
         "  cost_usd DESC"
       ]
@@ -340,7 +340,7 @@
         "  bytes_on_disk,\n",
         "  bytes_per_row\n",
         "FROM\n",
-        "  mdd_platform.ops.v_storage_footprint\n",
+        "  vulcan_mdd.ops.v_storage_footprint\n",
         "ORDER BY\n",
         "  source_name,\n",
         "  layer"
@@ -358,7 +358,7 @@
             "multilineTextboxSpec": {
               "lines": [
                 "# MDD Platform — Ops Dashboard\n",
-                "Metadata-driven CSV pipeline (bronze → data quality → silver, with quarantine & schema-drift rescue), orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Every widget queries governed views in `mdd_platform.ops` only.\n",
+                "Metadata-driven CSV pipeline (bronze → data quality → silver, with quarantine & schema-drift rescue), orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Every widget queries governed views in `vulcan_mdd.ops` only.\n",
                 "**Color key:** 🟢 ok · 🟡 warning · 🔴 critical\n"
               ]
             }
@@ -2300,7 +2300,7 @@
             "multilineTextboxSpec": {
               "lines": [
                 "## Data Quality & Quarantine\n",
-                "YAML rules evaluated per microbatch: failing rows land in `mdd_platform.quarantine.<source>` with `_failed_rules`. **Aging SLA: 24h** — `within_sla` 🟢 / `SLA_breached` 🔴.\n"
+                "YAML rules evaluated per microbatch: failing rows land in `vulcan_mdd.quarantine.<source>` with `_failed_rules`. **Aging SLA: 24h** — `within_sla` 🟢 / `SLA_breached` 🔴.\n"
               ]
             }
           },
@@ -4224,7 +4224,7 @@
               "frame": {
                 "showDescription": false,
                 "showTitle": true,
-                "title": "Recent PII-relevant access (who touched mdd_platform — silver flagged)"
+                "title": "Recent PII-relevant access (who touched Vulcan_MDD — silver flagged)"
               }
             }
           },
