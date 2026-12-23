@@ -24,7 +24,7 @@
 # MAGIC source_name: src_001_customers
 # MAGIC source_path: /Volumes/mdd_platform/landing/source_files/src_001_customers
 # MAGIC format: csv
-# MAGIC options: {header: 'true', delimiter: ','}
+# MAGIC options: {header: 'true', delimiter: 'auto'}   # 'auto' = per-file sniff (, | ; tab); fixed values like '|' also work
 # MAGIC columns: [{name: customer_id}, ...]
 # MAGIC business_keys: [customer_id]
 # MAGIC pii_columns: {email: email, phone: phone}
@@ -144,6 +144,56 @@ def write_bronze(bdf, batch_id, cfg, bronze_tbl, run_id, start_ts):
           VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'success', {a['n']}, {a['n']},
           {a['r'] or 0}, NULL, NULL, {('NULL' if warn is None else _q(warn))}, timestamp'{start_ts}', current_timestamp(), {_q(a['f'])})""")
 
+DELIM_CANDIDATES = [",", "|", ";", "\t"]
+
+def sniff_delimiter(path):
+    """Pick the delimiter from the file's header line - column names never contain data
+    delimiters, so counting the header alone can't be fooled by values like 'Doe, John'."""
+    try:
+        header = dbutils.fs.head(path, 4096).splitlines()[0]
+    except Exception:
+        return ","
+    counts = {d: header.count(d) for d in DELIM_CANDIDATES}
+    d, n = max(counts.items(), key=lambda kv: kv[1])
+    return d if n > 0 else ","
+
+def ingest_bronze_auto(cfg, run_id):
+    """delimiter: 'auto' - per-file delimiter detection (business may deliver comma- OR
+    pipe-delimited CSVs to the same source folder). Incrementality comes from bronze
+    provenance: files already present in bronze._source_file are skipped, so this path
+    coexists with files previously ingested by the Auto Loader path. Each new file's
+    header is sniffed and the file parsed with the full CSV batch reader (header +
+    quoting honored, PERMISSIVE + _rescued_data); everything downstream is identical
+    (_row_hash, per-file run_log, DQ, quarantine, silver MERGE)."""
+    start_ts = datetime.datetime.now()
+    src, tbl = cfg["source_name"], bronze_target(cfg)
+    create_bronze_table(cfg, tbl)
+    schema = StructType([StructField(c["name"], StringType()) for c in cfg["columns"]]
+                        + [StructField("_rescued_data", StringType())])
+    seen = {r["_source_file"] for r in spark.table(tbl).select("_source_file").distinct().collect()}
+    new_files = [f for f in dbutils.fs.ls(cfg["source_path"]) if not f.isDir and f.path not in seen]
+    if not new_files:
+        return
+    opts = dict(cfg.get("options") or {})
+    opts.pop("delimiter", None)
+    frames = []
+    for f in new_files:
+        d = sniff_delimiter(f.path)
+        reader = (spark.read.format("csv").schema(schema)
+                  .option("mode", "PERMISSIVE")
+                  .option("columnNameOfCorruptRecord", "_rescued_data")
+                  .option("header", "true")
+                  .option("delimiter", d))
+        for k, v in opts.items():
+            reader = reader.option(k, v)
+        frames.append(reader.load(f.path)
+                      .withColumn("_source_file", F.lit(f.path))
+                      .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f.modificationTime / 1000.0))))
+    bdf = frames[0]
+    for fr in frames[1:]:
+        bdf = bdf.unionByName(fr)
+    write_bronze(bdf, f"{run_id}_auto", cfg, tbl, run_id, start_ts)
+
 def ingest_bronze(cfg, run_id):
     """Auto Loader (cloudFiles) per source: PERMISSIVE mode, _rescued_data for schema drift,
     checkpointed, availableNow trigger -> incremental batch-style processing.
@@ -176,7 +226,10 @@ run_id = "run_" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
 import time; t0 = time.time()
 for cfg in get_active_configs():
     try:
-        ingest_bronze(cfg, run_id)
+        if str((cfg.get("options") or {}).get("delimiter", ",")).lower() == "auto":
+            ingest_bronze_auto(cfg, run_id)
+        else:
+            ingest_bronze(cfg, run_id)
     except Exception as e:
         spark.sql(f"""INSERT INTO {CAT}.audit.run_log (run_id, source_name, layer, status,
           rows_read, rows_written, rows_rescued, rows_quarantined, rows_merged, error_message, start_ts, end_ts)
@@ -437,6 +490,7 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Config reloads preserve `active`:** the Config Loader's `load_configs()` refreshes config content but never flips the `active` flag on reload — deactivate a source via the control table (`UPDATE mdd_platform.config.pipeline_configs SET active=false WHERE source_name=...`), not by removing its YAML. Genuinely new YAMLs still start active on first load.
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
 * **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
+* **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields).
 
 # COMMAND ----------
 
