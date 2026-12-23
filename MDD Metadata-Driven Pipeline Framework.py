@@ -149,18 +149,18 @@ DELIM_CANDIDATES = [",", "|", ";", "\t"]
 def sniff_delimiter(path):
     """Pick the delimiter from the file's header line - column names never contain data
     delimiters, so counting the header alone can't be fooled by values like 'Doe, John'.
-    Also detects a TRAILING delimiter (vendor exports often end every line with the
-    delimiter -> one extra empty token that would otherwise flag every row as rescued);
-    returns (delimiter, trailing_bool)."""
+    Returns (delimiter, header_line); the CALLER detects a trailing delimiter by comparing
+    the header's delimiter count with the configured column count - a whitespace-based
+    endswith test would miss tab-delimited files (rstrip() strips the tab itself)."""
     try:
         header = dbutils.fs.head(path, 4096).splitlines()[0]
     except Exception:
-        return ",", False
+        return ",", ""
     counts = {d: header.count(d) for d in DELIM_CANDIDATES}
     d, n = max(counts.items(), key=lambda kv: kv[1])
     if n == 0:
-        return ",", False
-    return d, header.rstrip().endswith(d)
+        return ",", ""
+    return d, header
 
 def landing_files(dir_path):
     """List non-directory files under a landing path. On serverless, dbutils FileInfo
@@ -197,8 +197,14 @@ def ingest_bronze_auto(cfg, run_id):
     opts = dict(cfg.get("options") or {})
     opts.pop("delimiter", None)
     frames = []
+    n_cols = len(cfg["columns"])
     for f in new_files:
-        d, trailing = sniff_delimiter(f["path"])
+        d, header = sniff_delimiter(f["path"])
+        # vendor trailing delimiter: the header carries one delimiter per configured
+        # column (n_cols delimiters -> n_cols+1 tokens) instead of n_cols-1; the pad
+        # field absorbs the extra empty token so rows are not flagged as rescued.
+        # Works for every delimiter incl. tab; more-than-one extra column still rescues.
+        trailing = bool(header) and header.count(d) == n_cols
         parse_schema = schema
         if trailing:
             # temporary extra field absorbs the trailing token so rows are not flagged
