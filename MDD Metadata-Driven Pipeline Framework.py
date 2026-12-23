@@ -62,7 +62,7 @@ def ensure_framework_tables():
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.run_log (
       run_id STRING, source_name STRING, layer STRING, status STRING, rows_read BIGINT,
       rows_written BIGINT, rows_rescued BIGINT, rows_quarantined BIGINT, rows_merged BIGINT,
-      error_message STRING, start_ts TIMESTAMP, end_ts TIMESTAMP)""")
+      error_message STRING, start_ts TIMESTAMP, end_ts TIMESTAMP, file_name STRING)""")
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.silver_watermarks (
       source_name STRING, last_processed_ingest_ts TIMESTAMP)""")
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.dq_metrics (
@@ -120,10 +120,13 @@ def write_bronze(bdf, batch_id, cfg, bronze_tbl, run_id, start_ts):
                   F.xxhash64(F.concat_ws("||", *[F.col(f"`{c['name']}`") for c in cfg["columns"]]))))
     bdf.write.format("delta").mode("append").option("mergeSchema", "false").saveAsTable(bronze_tbl)
     # single-pass fix: one scan computes total + rescued (was: two separate counts)
-    agg = (spark.table(bronze_tbl).filter(F.col("_batch_id") == str(batch_id)).agg(
-        F.count(F.lit(1)).alias("n"),
-        F.sum(F.when(F.col("_rescued_data").isNotNull(), 1).otherwise(0)).alias("r")).collect()[0])
-    total, rescued = agg["n"], (agg["r"] or 0)
+    file_aggs = (spark.table(bronze_tbl).filter(F.col("_batch_id") == str(batch_id))
+        .groupBy(F.coalesce(F.col("_source_file"), F.lit("(unknown)")).alias("f"))
+        .agg(F.count(F.lit(1)).alias("n"),
+             F.sum(F.when(F.col("_rescued_data").isNotNull(), 1).otherwise(0)).alias("r"))
+        .collect())
+    total = sum(a["n"] for a in file_aggs)
+    rescued = sum((a["r"] or 0) for a in file_aggs)
     ex = (cfg.get("bronze") or {}).get("exception_rules") or {}
     warn = None
     if ex.get("max_rescued_pct") is not None and total:
@@ -133,9 +136,13 @@ def write_bronze(bdf, batch_id, cfg, bronze_tbl, run_id, start_ts):
                 raise Exception(f"bronze exception rule tripped: rescued {pct:.1f}% > max_rescued_pct "
                                 f"{ex['max_rescued_pct']}% for {cfg['source_name']}")
             warn = f"rescued {pct:.1f}% exceeds max_rescued_pct {ex['max_rescued_pct']}%"
-    spark.sql(f"""INSERT INTO {CAT}.audit.run_log VALUES
-      ('{run_id}', '{cfg['source_name']}', 'bronze', 'success', {total}, {total},
-      {rescued}, NULL, NULL, {('NULL' if warn is None else _q(warn))}, timestamp'{start_ts}', current_timestamp())""")
+    # per-file grain: one run_log row per source file processed in this batch (file_name)
+    for a in file_aggs:
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+          (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+           rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+          VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'success', {a['n']}, {a['n']},
+          {a['r'] or 0}, NULL, NULL, {('NULL' if warn is None else _q(warn))}, timestamp'{start_ts}', current_timestamp(), {_q(a['f'])})""")
 
 def ingest_bronze(cfg, run_id):
     """Auto Loader (cloudFiles) per source: PERMISSIVE mode, _rescued_data for schema drift,
@@ -171,7 +178,9 @@ for cfg in get_active_configs():
     try:
         ingest_bronze(cfg, run_id)
     except Exception as e:
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'failed',
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log (run_id, source_name, layer, status,
+          rows_read, rows_written, rows_rescued, rows_quarantined, rows_merged, error_message, start_ts, end_ts)
+          VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'failed',
           NULL, NULL, NULL, NULL, NULL, '{str(e).replace("'", "''")[:4000]}', current_timestamp(), current_timestamp())""")
 print(f"bronze done in {(time.time()-t0):.0f}s")
 
@@ -371,9 +380,21 @@ def process_silver(cfg, run_id):
       USING (SELECT '{src}' s, timestamp'{max_ing}' w) u ON t.source_name = u.s
       WHEN MATCHED THEN UPDATE SET last_processed_ingest_ts = greatest(t.last_processed_ingest_ts, u.w)
       WHEN NOT MATCHED THEN INSERT (source_name, last_processed_ingest_ts) VALUES (u.s, u.w)""")
-    spark.sql(f"""INSERT INTO {CAT}.audit.run_log VALUES
-      ('{run_id}', '{src}', 'silver', 'success', {n_read}, {n_merge}, NULL, {n_quar}, {n_merge},
-       NULL, timestamp'{start_ts}', current_timestamp())""")
+    # per-file grain: attribute rows read / quarantined / merged to each bronze source file
+    fcol = F.coalesce(F.col("_source_file"), F.lit("(unknown)"))
+    read_quar = {r["f"]: r for r in df.groupBy(fcol.alias("f")).agg(
+        F.count(F.lit(1)).alias("read"),
+        F.sum(F.when(F.size("_failed_rules") > 0, 1).otherwise(0)).alias("quar")).collect()}
+    merged_by_file = {r["f"]: r["m"] for r in updates.groupBy(fcol.alias("f")).agg(
+        F.count(F.lit(1)).alias("m")).collect()}
+    for f in sorted(set(read_quar) | set(merged_by_file)):
+        rq = read_quar.get(f, {"read": 0, "quar": 0})
+        m = merged_by_file.get(f, 0)
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+          (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+           rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+          VALUES ('{run_id}', '{src}', 'silver', 'success', {rq["read"]}, {m}, NULL, {rq["quar"]}, {m},
+           NULL, timestamp'{start_ts}', current_timestamp(), {_q(f)})""")
     df.unpersist()       # single-pass hygiene: release the cached stage data
     updates.unpersist()
     print({"source": src, "strategy": strategy, "read": n_read, "quarantined": n_quar, "merged": n_merge})
@@ -415,6 +436,7 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Schedule:** this notebook runs as the hourly task of the "MDD Pipeline Orchestration Job" — everything is `availableNow`/watermark-based so runs drain only new data.
 # MAGIC * **Config reloads preserve `active`:** the Config Loader's `load_configs()` refreshes config content but never flips the `active` flag on reload — deactivate a source via the control table (`UPDATE mdd_platform.config.pipeline_configs SET active=false WHERE source_name=...`), not by removing its YAML. Genuinely new YAMLs still start active on first load.
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
+* **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
 
 # COMMAND ----------
 
