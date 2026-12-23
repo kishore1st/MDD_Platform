@@ -404,7 +404,15 @@ def process_silver(cfg, run_id):
       _batch_id STRING, _failed_rules ARRAY<STRING>, _quarantine_ts TIMESTAMP)""")
     df = (spark.table(f"{CAT}.bronze.{src}").where(F.col("_ingest_ts") > F.lit(get_watermark(src)))
           .withColumn("_failed_rules",
-              F.array_compact(F.array(*[F.when(~rule_expr(r), F.lit(r["name"])) for r in cfg["quality_rules"]]))))
+              F.array_compact(F.array(
+                  *[F.when(~rule_expr(r), F.lit(r["name"])) for r in cfg["quality_rules"]],
+                  # SYSTEM RULE (not in YAML): a bronze row that carries _rescued_data did NOT
+                  # parse cleanly - it is a BAD record. PERMISSIVE still fills the leading
+                  # fields, so data rules alone can pass (pipe file with trailing delimiter
+                  # once merged to silver on valid-looking prefix fields). Rescued rows are
+                  # quarantined here and never merged to silver - same policy for the
+                  # batch (auto-delimiter) and streaming (Auto Loader) bronze paths.
+                  F.when(F.col("_rescued_data").isNotNull(), F.lit("rescued_in_bronze"))))))
     # single-pass fix: cache once — every action below (quar/updates/metrics/watermark)
     # reuses this instead of re-scanning bronze + re-evaluating all rules per action.
     df = df.cache()
@@ -463,6 +471,12 @@ def process_silver(cfg, run_id):
         for i, r in enumerate(cfg["quality_rules"]):
             spark.sql(f"""INSERT INTO {CAT}.audit.dq_metrics VALUES
               ('{run_id}', '{src}', '{r['name']}', {agg_row[f"p{i}"] or 0}, {agg_row[f"f{i}"] or 0}, current_timestamp())""")
+    # system rule metrics (runs even when the source has no YAML rules): rescued bronze
+    # records are bad records - quarantined, never merged to silver
+    agg_r = (df.agg(F.sum(F.when(F.col("_rescued_data").isNull(), 1).otherwise(0)).alias("p"),
+                    F.sum(F.when(F.col("_rescued_data").isNotNull(), 1).otherwise(0)).alias("f")).collect()[0])
+    spark.sql(f"""INSERT INTO {CAT}.audit.dq_metrics VALUES
+      ('{run_id}', '{src}', 'rescued_in_bronze', {agg_r["p"] or 0}, {agg_r["f"] or 0}, current_timestamp())""")
     max_ing = df.agg(F.max("_ingest_ts")).collect()[0][0]
     spark.sql(f"""MERGE INTO {CAT}.audit.silver_watermarks t
       USING (SELECT '{src}' s, timestamp'{max_ing}' w) u ON t.source_name = u.s
@@ -526,6 +540,7 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
 * **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
 * **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields). Vendor trailing delimiters (every line ending with the delimiter, e.g. pipe exports) are detected per file and absorbed via a temporary `_trailing_pad` field, so such files parse clean without rescue flags.
+* **Rescued = bad record policy:** any bronze row carrying `_rescued_data` fails the SYSTEM rule `rescued_in_bronze` (visible in `audit.dq_metrics` and in quarantine `_failed_rules`) and is routed to quarantine — it is NEVER merged to silver, even when the parsed prefix fields look valid. Applies to both the auto-delimiter batch path and the Auto Loader streaming path.
 
 # COMMAND ----------
 
