@@ -237,32 +237,87 @@ def to_bronze_contract(edf, cfg, path):
             exprs.append(F.col(n).cast("string").alias(n))
     return edf.select(*exprs).withColumn("_rescued_data", F.lit(None).cast("string"))
 
+def _file_head(path, n=4096):
+    try:
+        h = dbutils.fs.head(path, n)
+        return h.decode() if isinstance(h, bytes) else h
+    except Exception:
+        return None
+
+def _json_multiline_guess(path, opts):
+    """Per-file multiline auto-detection: leading '[' = JSON array (multiLine
+    true); leading '{' with a '{' on the next non-empty line = JSONL (false);
+    a single pretty-printed object = true. options.multiline (legacy) is only
+    the fallback when the head bytes are unreadable or indeterminate."""
+    fb = str(opts.get("multiline", "false")).lower() == "true"
+    head = _file_head(path)
+    if head is None:
+        return fb
+    lines = [l.strip() for l in head.split("\n") if l.strip()]
+    if not lines:
+        return fb
+    if lines[0].startswith("["):
+        return True
+    if lines[0].startswith("{"):
+        if len(lines) > 1 and lines[1].startswith("{"):
+            return False
+        return True
+    return fb
+
 def read_json_file(path, cfg, schema):
     """JSON adapter (native reader, verified on serverless): flat JSON objects whose
     keys match the YAML columns (the 'header' concept - extra keys ignored, missing
     keys NULL). Explicit all-STRING schema + PERMISSIVE + columnNameOfCorruptRecord
     _rescued_data: malformed records land in _rescued_data and follow the
-    rescued=bad record policy (quarantine), identical to CSV. options.multiline
-    'true' for pretty-printed / single-array files; default false = one JSON object
-    per line (JSONL, also .jsonl/.ndjson)."""
+    rescued=bad record policy (quarantine), identical to CSV.
+
+    multiline is AUTO-DETECTED per file (options.multiline is only a legacy
+    fallback): a leading '[' (compact or pretty JSON array) reads multiLine=true;
+    a leading '{' followed by another '{' line reads as JSONL (one object per
+    line, also .jsonl/.ndjson); a single pretty-printed object reads
+    multiLine=true. A safety retry with the opposite mode fires when the chosen
+    mode yields ZERO valid (non-rescued) rows - no format needs YAML edits."""
     opts = dict(cfg.get("options") or {})
-    return (spark.read.schema(schema)
-            .option("mode", "PERMISSIVE")
-            .option("columnNameOfCorruptRecord", "_rescued_data")
-            .option("multiLine", str(opts.get("multiline", "false")).lower())
-            .json(path))
+    def _read(ml):
+        return (spark.read.schema(schema)
+                .option("mode", "PERMISSIVE")
+                .option("columnNameOfCorruptRecord", "_rescued_data")
+                .option("multiLine", str(ml).lower())
+                .json(path))
+    ml = _json_multiline_guess(path, opts)
+    df = _read(ml)
+    if df.filter(F.col("_rescued_data").isNull()).limit(1).count() == 0:
+        alt = _read(not ml)
+        if alt.filter(F.col("_rescued_data").isNull()).limit(1).count() > 0:
+            return alt
+    return df
+
+def _xml_rowtag_guess(path):
+    """row_tag fallback: the ROOT element's FIRST CHILD name (the common flat
+    <root><row>...</row>...</root> structure). Nested hierarchies still need the
+    explicit options.row_tag - the guess is only a safety net for XML drops into
+    a source whose YAML never anticipated them."""
+    import re as _re
+    head = _file_head(path)
+    if head is None:
+        return None
+    tags = _re.findall(r"<([A-Za-z_][\w.-]*)[ >/]", head)
+    return tags[1] if len(tags) >= 2 else None
 
 def read_xml_file(path, cfg, schema):
     """XML adapter (native spark-xml on the serverless classpath, verified): flat
     child elements per row. Requires options.row_tag - the repeating element name
-    (e.g. row_tag: claim for <claims><claim>...</claim></claims>). Explicit
-    all-STRING schema + PERMISSIVE + columnNameOfCorruptRecord _rescued_data:
-    malformed records follow the rescued=bad record policy, identical to CSV/JSON."""
+    (e.g. row_tag: claim for <claims><claim>...</claim></claims>) - when absent,
+    falls back to the root element's first child name (flat <root><row> XML).
+    Explicit all-STRING schema + PERMISSIVE + columnNameOfCorruptRecord
+    _rescued_data: malformed records follow the rescued=bad record policy,
+    identical to CSV/JSON."""
     opts = dict(cfg.get("options") or {})
-    tag = opts.get("row_tag")
+    tag = opts.get("row_tag") or _xml_rowtag_guess(path)
     if not tag:
         raise Exception(f"{path}: XML files need options.row_tag - the repeating row "
-                        f"element (e.g. row_tag: claim)")
+                        f"element (e.g. row_tag: claim) - and the root element has no "
+                        f"discernible first child to fall back to")
     return (spark.read.format("xml").schema(schema)
             .option("rowTag", str(tag))
             .option("mode", "PERMISSIVE")
