@@ -23,7 +23,7 @@
 # MAGIC ```yaml
 # MAGIC source_name: src_001_customers
 # MAGIC source_path: /Volumes/mdd_platform/landing/source_files/src_001_customers
-# MAGIC format: csv
+# MAGIC format: csv                 # csv (default) | xlsx/xls | json | xml | parquet - batch path dispatches PER FILE by extension, folders may mix formats (options: sheet_name, data_address, header_rows, multiline, row_tag)
 # MAGIC options: {header: 'true', delimiter: 'auto'}   # 'auto' = per-file sniff (, | ; tab); fixed values like '|' also work
 # MAGIC columns: [{name: customer_id}, ...]
 # MAGIC business_keys: [customer_id]
@@ -177,14 +177,122 @@ def landing_files(dir_path):
             out.append({"path": path, "modificationTime": f.modificationTime})
     return out
 
+def read_excel_file(path, cfg):
+    """Excel (xlsx/xls) adapter - NATIVE built-in Excel reader (DBR 17.1+, verified on
+    serverless compute): distributed, no external libraries, no driver-side size limits.
+    Reads the configured sheet (options.sheet_name, default first sheet; or
+    options.data_address for a range like Sheet1!A3:E50, which wins over sheet_name;
+    options.header_rows, default 1) and aligns to the YAML columns by name - extra
+    Excel columns are ignored, missing ones become NULL (silver DQ catches them).
+    Every cell is cast to the bronze STRING contract: money via its declared
+    decimal(p,s) (exact - no IEEE float artifacts), datetime cells via date_format
+    with the column's YAML date format (identical to the equivalent CSV feed), and
+    text date cells pass through raw so silver's format-aware parse handles them.
+    try_cast keeps malformed cells NULL instead of failing the run - Excel has no
+    corrupt-record rescue, silver DQ is the net. Declare decimal(p,s) for numeric
+    columns in the YAML: string/absent types stringify inferred numerics raw (Excel
+    IEEE artifacts possible, e.g. '75.70999999999999')."""
+    opts = dict(cfg.get("options") or {})
+    reader = (spark.read.format("excel")
+              .option("headerRows", int(opts.get("header_rows", 1))))
+    addr = opts.get("data_address") or opts.get("sheet_name")
+    if addr:
+        reader = reader.option("dataAddress", str(addr))
+    edf = reader.load(path)
+    return to_bronze_contract(edf, cfg, path)
+
+def to_bronze_contract(edf, cfg, path):
+    """Shared typed-DataFrame -> bronze STRING-contract projection (Excel + Parquet
+    adapters): aligns to the YAML columns by name - extra source columns ignored,
+    missing ones NULL (silver DQ catches them) - and casts every cell per its YAML
+    type: money via declared decimal(p,s) (exact, no IEEE float artifacts), datetime
+    cells via date_format with the column's YAML date format (identical to the
+    equivalent CSV feed), text date cells pass through raw for silver's format-aware
+    parse. try_cast keeps malformed cells NULL instead of failing the run."""
+    col_names = [c["name"] for c in cfg["columns"]]
+    present = set(edf.columns)
+    missing = [c for c in col_names if c not in present]
+    if len(missing) > len(col_names) // 2:
+        raise Exception(f"{path}: source columns {edf.columns[:12]} do not match the configured "
+                        f"columns (missing: {missing[:12]}) - check the source's headers/keys vs the YAML columns")
+    exprs = []
+    for c in cfg["columns"]:
+        n, typ = c["name"], str(c.get("type") or "string").lower()
+        if n not in present:
+            exprs.append(F.lit(None).cast("string").alias(n))
+        elif typ.startswith("decimal"):
+            # malformed decimal types usually come from unquoted YAML flow mappings: the
+            # comma in decimal(12,2) acts as a flow separator and the type arrives as
+            # 'decimal(12' - fail loudly with the fix instead of generating broken SQL
+            if not (typ.rstrip().endswith(")") and "," in typ):
+                raise Exception(f"{path}: column {n}: malformed decimal type {typ!r} - quote "
+                                f"types containing commas in the YAML (type: 'decimal(12,2)')")
+            exprs.append(F.expr(f"try_cast(`{n}` AS {typ.upper()})").cast("string").alias(n))
+        elif typ in ("date", "timestamp") and c.get("format"):
+            # typed cells -> YAML date format; text date cells fall through raw for silver's parse
+            exprs.append(F.coalesce(
+                F.expr(f"date_format(try_cast(`{n}` AS TIMESTAMP), '{c['format']}')"),
+                F.col(n).cast("string")).alias(n))
+        else:
+            exprs.append(F.col(n).cast("string").alias(n))
+    return edf.select(*exprs).withColumn("_rescued_data", F.lit(None).cast("string"))
+
+def read_json_file(path, cfg, schema):
+    """JSON adapter (native reader, verified on serverless): flat JSON objects whose
+    keys match the YAML columns (the 'header' concept - extra keys ignored, missing
+    keys NULL). Explicit all-STRING schema + PERMISSIVE + columnNameOfCorruptRecord
+    _rescued_data: malformed records land in _rescued_data and follow the
+    rescued=bad record policy (quarantine), identical to CSV. options.multiline
+    'true' for pretty-printed / single-array files; default false = one JSON object
+    per line (JSONL, also .jsonl/.ndjson)."""
+    opts = dict(cfg.get("options") or {})
+    return (spark.read.schema(schema)
+            .option("mode", "PERMISSIVE")
+            .option("columnNameOfCorruptRecord", "_rescued_data")
+            .option("multiLine", str(opts.get("multiline", "false")).lower())
+            .json(path))
+
+def read_xml_file(path, cfg, schema):
+    """XML adapter (native spark-xml on the serverless classpath, verified): flat
+    child elements per row. Requires options.row_tag - the repeating element name
+    (e.g. row_tag: claim for <claims><claim>...</claim></claims>). Explicit
+    all-STRING schema + PERMISSIVE + columnNameOfCorruptRecord _rescued_data:
+    malformed records follow the rescued=bad record policy, identical to CSV/JSON."""
+    opts = dict(cfg.get("options") or {})
+    tag = opts.get("row_tag")
+    if not tag:
+        raise Exception(f"{path}: XML files need options.row_tag - the repeating row "
+                        f"element (e.g. row_tag: claim)")
+    return (spark.read.format("xml").schema(schema)
+            .option("rowTag", str(tag))
+            .option("mode", "PERMISSIVE")
+            .option("columnNameOfCorruptRecord", "_rescued_data")
+            .load(path))
+
+def read_parquet_file(path, cfg):
+    """Parquet adapter (native reader): self-describing typed columns, projected to
+    the YAML columns by name and normalized by to_bronze_contract - identical
+    stringification to the Excel adapter (declared decimal(p,s) exact, YAML date
+    format for dates). Single parquet FILE drops (multi-file parquet folders are not
+    landing files). No rescue concept - schema is valid by construction, silver DQ
+    is the net."""
+    return to_bronze_contract(spark.read.parquet(path), cfg, path)
+
 def ingest_bronze_auto(cfg, run_id):
-    """delimiter: 'auto' - per-file delimiter detection (business may deliver comma- OR
-    pipe-delimited CSVs to the same source folder). Incrementality comes from bronze
-    provenance: files already present in bronze._source_file are skipped, so this path
-    coexists with files previously ingested by the Auto Loader path. Each new file's
-    header is sniffed and the file parsed with the full CSV batch reader (header +
-    quoting honored, PERMISSIVE + _rescued_data); everything downstream is identical
-    (_row_hash, per-file run_log, DQ, quarantine, silver MERGE)."""
+    """Batch provenance path - incrementality comes from bronze _source_file: files
+    already present in bronze are skipped, so this coexists with files previously
+    ingested by the Auto Loader path; everything downstream is identical (_row_hash,
+    per-file run_log, DQ, quarantine, silver MERGE). One source folder may MIX file
+    formats with the same header/columns - each new file is dispatched by extension:
+    .csv (per-file delimiter sniff, full CSV batch reader, header + quoting honored,
+    PERMISSIVE + _rescued_data; needs options.delimiter 'auto'), .xlsx/.xls (native
+    built-in Excel reader via read_excel_file), .json/.jsonl/.ndjson (native reader,
+    PERMISSIVE + _rescued_data, via read_json_file), .xml (native spark-xml with
+    options.row_tag, via read_xml_file), .parquet (native reader + shared
+    normalization, via read_parquet_file). All adapters emit the same bronze STRING
+    contract, so _row_hash dedup and the silver MERGE work ACROSS formats - the same
+    record delivered once as CSV, once as Excel and once as JSON resolves to a single
+    silver row (latest _ingest_ts/_file_mtime wins). Unknown extensions fail loudly."""
     start_ts = datetime.datetime.now()
     src, tbl = cfg["source_name"], bronze_target(cfg)
     create_bronze_table(cfg, tbl)
@@ -199,6 +307,30 @@ def ingest_bronze_auto(cfg, run_id):
     frames = []
     n_cols = len(cfg["columns"])
     for f in new_files:
+        # universal per-file dispatch by extension: one wrapper understands the incoming
+        # file type and hands it to the matching adapter - all adapters emit the same
+        # bronze STRING contract, so ONE source folder may mix csv/xlsx/xls/json/xml/
+        # parquet files with the same header/columns. Unknown extensions fail loudly
+        # (whitelisted types only) instead of being blindly parsed as CSV.
+        ext = "." + f["path"].rsplit(".", 1)[-1].lower() if "." in f["path"] else ""
+        prov = (lambda df: df
+                .withColumn("_source_file", F.lit(f["path"]))
+                .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f["modificationTime"] / 1000.0))))
+        if ext in (".xlsx", ".xls"):
+            frames.append(prov(read_excel_file(f["path"], cfg)))
+            continue
+        if ext in (".json", ".jsonl", ".ndjson"):
+            frames.append(prov(read_json_file(f["path"], cfg, schema)))
+            continue
+        if ext == ".xml":
+            frames.append(prov(read_xml_file(f["path"], cfg, schema)))
+            continue
+        if ext == ".parquet":
+            frames.append(prov(read_parquet_file(f["path"], cfg)))
+            continue
+        if ext != ".csv":
+            raise Exception(f"{f['path']}: unsupported file type {ext or '(no extension)'} - "
+                            f"whitelisted: .csv .xlsx .xls .json .jsonl .ndjson .xml .parquet")
         d, header = sniff_delimiter(f["path"])
         # vendor trailing delimiter: the header carries one delimiter per configured
         # column (n_cols delimiters -> n_cols+1 tokens) instead of n_cols-1; the pad
@@ -261,7 +393,11 @@ run_id = "run_" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
 import time; t0 = time.time()
 for cfg in get_active_configs():
     try:
-        if str((cfg.get("options") or {}).get("delimiter", ",")).lower() == "auto":
+        fmt = str(cfg.get("format") or "csv").lower()
+        if fmt in ("xlsx", "xls", "json", "xml", "parquet") or str((cfg.get("options") or {}).get("delimiter", ",")).lower() == "auto":
+            # non-CSV formats and 'auto' delimiter sources ride the batch provenance
+            # path, which dispatches per file by extension (csv/xlsx/xls/json/xml/
+            # parquet adapters); 'auto' keeps its per-file CSV delimiter sniff
             ingest_bronze_auto(cfg, run_id)
         else:
             ingest_bronze(cfg, run_id)
@@ -415,10 +551,13 @@ def process_silver(cfg, run_id):
                   F.when(F.col("_rescued_data").isNotNull(), F.lit("rescued_in_bronze"))))))
     # single-pass fix: cache once — every action below (quar/updates/metrics/watermark)
     # reuses this instead of re-scanning bronze + re-evaluating all rules per action.
-    df = df.cache()
+    df = df.localCheckpoint(eager=True)  # NOT .cache(): on serverless, cache() materializes
+    # to a UC temp session schema/volume, and the workspace temp-schema quota (50) has
+    # blocked that before. localCheckpoint keeps the single-pass semantics (materialize
+    # once, reuse for quarantine/metrics/MERGE/watermark) with executor-local storage.
     n_read = df.count()  # materializes the cache — the ONLY bronze scan of this stage
     if n_read == 0:
-        df.unpersist()
+        pass  # localCheckpoint blocks need no explicit unpersist
         print(src, "skipped (watermark)"); return
     quar = (df.filter(F.size("_failed_rules") > 0).withColumn("_quarantine_ts", F.current_timestamp())
             .select(*[c["name"] for c in cfg["columns"]], "_rescued_data", "_source_file",
@@ -432,9 +571,12 @@ def process_silver(cfg, run_id):
                .withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
                .withColumn("_merged_ts", F.current_timestamp()))
     # single-pass fix: materialize the dedup window ONCE — the count and all MERGEs below
-    # (SCD2 close, SCD2 insert, SCD1 merge) read from this cache instead of re-running
-    # the window + rule evaluation per action.
-    updates = updates.cache()
+    # (SCD2 close, SCD2 insert, SCD1 merge) read from this instead of re-running
+    # the window + rule evaluation per action. localCheckpoint, NOT .cache(): on
+    # serverless, cache() materializes to a UC temp session schema/volume, which the
+    # workspace temp-schema quota (50) has blocked; localCheckpoint keeps the same
+    # executor-local single-pass semantics.
+    updates = updates.localCheckpoint(eager=True)
     n_merge = updates.count()
     updates.select(*[F.expr(col_cast(c)) for c in kept], *transform_selects(cfg), "_ingest_ts", "_merged_ts", "_row_hash").createOrReplaceTempView(f"silver_updates_{src}")
     on = " AND ".join(f"t.`{k}` = s.`{k}`" for k in silver_merge_keys(cfg))
@@ -497,12 +639,22 @@ def process_silver(cfg, run_id):
            rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
           VALUES ('{run_id}', '{src}', 'silver', 'success', {rq["read"]}, {m}, NULL, {rq["quar"]}, {m},
            NULL, timestamp'{start_ts}', current_timestamp(), {_q(f)})""")
-    df.unpersist()       # single-pass hygiene: release the cached stage data
-    updates.unpersist()
+    pass  # localCheckpoint blocks are released with the DataFrame - no explicit unpersist
+    pass  # localCheckpoint blocks are released with the DataFrame - no explicit unpersist
     print({"source": src, "strategy": strategy, "read": n_read, "quarantined": n_quar, "merged": n_merge})
 
 for cfg in get_active_configs():
-    process_silver(cfg, run_id)
+    try:
+        process_silver(cfg, run_id)
+    except Exception as e:
+        # containment parity with the bronze loop: one source's silver failure (bad
+        # config, transient serverless temp-volume quota, ...) is recorded as a failed
+        # run_log row instead of failing the whole pipeline run
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log (run_id, source_name, layer, status,
+          rows_read, rows_written, rows_rescued, rows_quarantined, rows_merged, error_message, start_ts, end_ts)
+          VALUES ('{run_id}', '{cfg['source_name']}', 'silver', 'failed',
+          NULL, NULL, NULL, NULL, NULL, '{str(e).replace("'", "''")[:4000]}', current_timestamp(), current_timestamp())""")
+        print(f"{cfg['source_name']}: silver FAILED - {str(e)[:200]}")
 
 # COMMAND ----------
 
@@ -540,6 +692,8 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
 * **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
 * **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields). Vendor trailing delimiters (every line ending with the delimiter, e.g. pipe exports) are detected per file and absorbed via a temporary `_trailing_pad` field, so such files parse clean without rescue flags.
+* **Excel sources (xlsx/xls):** `format: xlsx` in the source YAML routes to the native built-in Excel reader (DBR 17.1+; distributed, no external libraries, verified on serverless). Options: `sheet_name` (default first sheet), `data_address` (cell range, e.g. `Sheet1!A3:E50`; wins over sheet_name), `header_rows` (default 1). Excel headers must match the YAML column names: extra columns are ignored, missing ones become NULL (silver DQ catches them). Datetime cells are stringified with each column's YAML date format (identical to the CSV feed); declare `decimal(p,s)` for numeric columns so amounts stringify exactly. Excel has no corrupt-record rescue: malformed cells null out (`try_cast`) and silver DQ is the net.
+* **Mixed-format folders (JSON / XML / Parquet alongside CSV/Excel):** file dispatch is per file by extension, so ONE source folder may mix `.csv`, `.xlsx/.xls`, `.json/.jsonl/.ndjson`, `.xml`, `.parquet` files with the same columns. JSON: flat objects, keys = column names (extra keys ignored, missing NULL); `options.multiline: 'true'` for pretty-printed files; malformed records rescue into quarantine exactly like CSV. XML: flat child elements, requires `options.row_tag` (the repeating element, e.g. `row_tag: claim` for `<claims><claim>…</claim></claims>`). Parquet: typed columns stringify identically to Excel (declare `decimal(p,s)` and date formats in the YAML); single-file drops only. Unknown extensions fail loudly per file with a run_log error. The same record delivered in two formats dedups in silver (`_row_hash` + business-key MERGE).
 * **Rescued = bad record policy:** any bronze row carrying `_rescued_data` fails the SYSTEM rule `rescued_in_bronze` (visible in `audit.dq_metrics` and in quarantine `_failed_rules`) and is routed to quarantine — it is NEVER merged to silver, even when the parsed prefix fields look valid. Applies to both the auto-delimiter batch path and the Auto Loader streaming path.
 
 # COMMAND ----------
