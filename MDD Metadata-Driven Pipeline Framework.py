@@ -284,13 +284,18 @@ def read_json_file(path, cfg, schema):
                 .option("columnNameOfCorruptRecord", "_rescued_data")
                 .option("multiLine", str(ml).lower())
                 .json(path))
-    # NOTE: probing validity by referencing ONLY the corrupt-record column is
-    # forbidden by Spark (UNSUPPORTED_FEATURE.QUERY_ONLY_CORRUPT_RECORD_COLUMN),
-    # so the probe always projects a real column alongside the _rescued_data filter.
+    # NOTE: a query whose FILTER PREDICATE references only the corrupt-record
+    # column is forbidden by Spark (UNSUPPORTED_FEATURE.QUERY_ONLY_CORRUPT_
+    # RECORD_COLUMN) - even with other columns in the projection. The probe
+    # therefore puts a real column INTO the predicate alongside _rescued_data
+    # (verified working on serverless; the deprecated df.cache() workaround also
+    # hits the UC temp-schema quota - never cache() a JSON read here).
     def _has_valid(d):
         real = [c for c in d.columns if c != "_rescued_data"]
-        probe = F.col(real[0]) if real else F.lit(1)
-        return d.filter(F.col("_rescued_data").isNull()).select(probe).limit(1).count() > 0
+        if not real:
+            return True
+        cond = F.col("_rescued_data").isNull() & F.col(real[0]).isNotNull()
+        return d.filter(cond).limit(1).count() > 0
     ml = _json_multiline_guess(path, opts)
     df = _read(ml)
     if not _has_valid(df):
