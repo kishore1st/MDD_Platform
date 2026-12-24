@@ -412,17 +412,26 @@ print(f"bronze done in {(time.time()-t0):.0f}s")
 
 # DBTITLE 1,Stage 3 — Quality Rules + Quarantine + Silver MERGE
 def rule_expr(rule):
-    """YAML rule -> Spark boolean expression. try_cast: malformed numerics fail the rule (quarantine) instead of crashing."""
+    """YAML rule -> Spark boolean expression. try_cast: malformed numerics fail the rule
+    (quarantine) instead of crashing. range/allowed PASS NULL and empty values -
+    not_null is the explicit presence gate (nullable column + range rule no longer
+    quarantines its own NULLs)."""
     c = F.col(f"`{rule['column']}`")
     if rule["rule"] == "not_null":
         return c.isNotNull() & (F.length(F.trim(c)) > 0)
     if rule["rule"] == "regex":
         return c.rlike(rule["pattern"])
     if rule["rule"] == "range":
+        # NULL / empty PASS (declare not_null to enforce presence) - a nullable column
+        # with a range rule must not quarantine its own NULLs. Malformed non-null
+        # values still fail: try_cast yields NULL while the raw value is non-empty.
         d = F.expr(f"try_cast(`{rule['column']}` as double)")
-        return d.isNotNull() & (d >= F.lit(rule["min"])) & (d <= F.lit(rule["max"]))
+        missing = c.isNull() | (F.length(F.trim(c)) == 0)
+        return missing | (d.isNotNull() & (d >= F.lit(rule["min"])) & (d <= F.lit(rule["max"])))
     if rule["rule"] == "allowed":
-        return c.isin(rule["values"])
+        # NULL / empty PASS - not_null is the explicit presence gate
+        missing = c.isNull() | (F.length(F.trim(c)) == 0)
+        return missing | c.isin(rule["values"])
     raise ValueError(f"unknown rule {rule['rule']}")
 
 def get_watermark(src):
