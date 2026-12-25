@@ -55,6 +55,12 @@ CKPT_VOL = f"/Volumes/{CAT}/config/checkpoints"
 dbutils.widgets.text("source_name", "", "Process only this source (optional)")
 SOURCE_PARAM = dbutils.widgets.get("source_name").strip()
 
+# Optional transformation backfill (on-demand runbook mode): recompute silver
+# transformation columns for EXISTING rows from the source fields already stored
+# in silver. Empty (default) = normal incremental run only.
+dbutils.widgets.text("backfill_transforms", "", "true = backfill transformations for existing silver rows")
+BACKFILL_TRANSFORMS = dbutils.widgets.get("backfill_transforms").strip().lower() in ("true", "yes", "1", "all")
+
 def ensure_framework_tables():
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.pipeline_configs (
       source_name STRING, config STRING, business_keys STRING, pii_columns STRING,
@@ -716,7 +722,14 @@ def process_silver(cfg, run_id):
     # executor-local single-pass semantics.
     updates = updates.localCheckpoint(eager=True)
     n_merge = updates.count()
-    updates.select(*[F.expr(col_cast(c)) for c in kept], *transform_selects(cfg), "_ingest_ts", "_merged_ts", "_row_hash").createOrReplaceTempView(f"silver_updates_{src}")
+    # evaluate transformation expressions on the SILVER-TYPED projection, not the raw
+    # landing strings: cast kept columns first, then compute transforms from the typed
+    # values - identical semantics to backfill_transformations() (which reads silver).
+    # (Previously transforms ran against raw strings here, so e.g. 'salary >= 100000'
+    # implicit-cast the string to BIGINT and hard-failed on values like '95000.50'.)
+    updates.select(*[F.expr(col_cast(c)) for c in kept], "_ingest_ts", "_merged_ts", "_row_hash") \
+           .select(*[F.col(c["name"]) for c in kept], *transform_selects(cfg), "_ingest_ts", "_merged_ts", "_row_hash") \
+           .createOrReplaceTempView(f"silver_updates_{src}")
     on = " AND ".join(f"t.`{k}` = s.`{k}`" for k in silver_merge_keys(cfg))
     # --- merge strategy (YAML): silver.merge_strategy scd1 (default) | scd2 | scd1+scd2 ---
     # (strategy + hist_tbl computed above alongside s_cfg)
@@ -781,9 +794,65 @@ def process_silver(cfg, run_id):
     pass  # localCheckpoint blocks are released with the DataFrame - no explicit unpersist
     print({"source": src, "strategy": strategy, "read": n_read, "quarantined": n_quar, "merged": n_merge})
 
+def backfill_transformations(cfg, run_id):
+    """Backfill option: recompute silver.transformations for EXISTING rows from the
+    source fields already stored in silver (cast types) - the incremental watermark
+    and hash-guarded MERGE never revisit them after a transformation is added to the
+    YAML. Idempotent: adds missing transformation columns first (schema evolution),
+    then UPDATEs rows where any transformation column is still NULL (rows whose expr
+    legitimately yields NULL are harmlessly re-touched). Reads silver values, NOT
+    bronze - if an expr references a column absent from silver (exclude_columns) or
+    a PII-masked input whose mask would surface, backfill cannot recompute it:
+    re-send the source file or use runbook rebuild. _row_hash is never touched
+    (transformations never join the hash), so SCD2 history and dedup stay intact.
+    SCD2 history rows are backfilled with the same exprs when present."""
+    src = cfg["source_name"]
+    ts = silver_transformations(cfg)
+    if not ts:
+        print(src, "backfill skipped (no transformations declared)")
+        return
+    s_cfg = cfg.get("silver") or {}
+    strategy = (s_cfg.get("merge_strategy") or cfg.get("merge_strategy") or "scd1").lower()
+    silver_tbl = silver_target(cfg)
+    hist_tbl = ((s_cfg.get("scd2") or {}).get("target_table") or f"{silver_tbl}_history")
+    targets = [silver_tbl] + ([hist_tbl] if strategy in ("scd2", "scd1+scd2") else [])
+    start_ts = datetime.datetime.now()
+    added = []
+    for t in targets:
+        if not spark.catalog.tableExists(t):
+            print(f"{src}: backfill skipped - {t} does not exist (no silver data yet)")
+            return
+        have = {str(r["col_name"]).lower() for r in spark.sql(f"DESCRIBE TABLE {t}").collect()
+                if not str(r["col_name"]).startswith("#")}
+        for tr in ts:
+            if tr["column"].lower() not in have:
+                cmt = f" COMMENT {_q(tr['comment'])}" if tr.get("comment") else ""
+                spark.sql(f"ALTER TABLE {t} ADD COLUMN `{tr['column']}` {(tr.get('type') or 'STRING').upper()}{cmt}")
+                added.append(f"{t}.{tr['column']}")
+    set_clause = ", ".join(f"`{tr['column']}` = cast(({tr['expr']}) as {(tr.get('type') or 'STRING').upper()})"
+                           for tr in ts)
+    where_null = " OR ".join(f"`{tr['column']}` IS NULL" for tr in ts)
+    totals = {}
+    for t in targets:
+        rows = spark.sql(f"UPDATE {t} SET {set_clause} WHERE {where_null}").collect()
+        rd_ = rows[0].asDict() if rows else {}
+        totals[t] = rd_.get("num_affected_rows", -1)
+        print(f"{src}: backfill updated {totals[t]} row(s) in {t}")
+    n_total = sum(v for v in totals.values() if isinstance(v, int) and v > 0)
+    msg = (f"[TRANSFORM_BACKFILL] recomputed {len(ts)} transformation(s) from source fields already in silver"
+           + (f"; added columns: {', '.join(added)}" if added else "")
+           + f"; rows updated per table: {totals}")
+    spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+      (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+       rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+      VALUES ('{run_id}', '{src}', 'silver', 'success', NULL, {n_total if n_total else 'NULL'}, NULL, NULL, NULL,
+       {_q(msg)}, timestamp'{start_ts}', current_timestamp(), NULL)""")
+
 for cfg in get_active_configs():
     try:
         process_silver(cfg, run_id)
+        if BACKFILL_TRANSFORMS:
+            backfill_transformations(cfg, run_id)
     except Exception as e:
         # containment parity with the bronze loop: one source's silver failure (bad
         # config, transient serverless temp-volume quota, ...) is recorded as a failed

@@ -98,5 +98,17 @@ silver:
   cluster_by:
   - employee_key
   - product_key
-  transformations: []
+  transformations:
+  - column: net_sales
+    type: decimal(14,2)
+    comment: Net sales = sales_amt - expenses - shipping_charges
+    expr: sales_amt - expenses - shipping_charges
+  - column: rev_per_unit
+    type: decimal(14,2)
+    comment: Revenue per unit ordered (NULL-safe on zero qty)
+    expr: round(sales_amt / nullif(order_qty, 0), 2)
+  - column: region_channel
+    type: string
+    comment: Uppercased region|channel marketing label
+    expr: upper(concat(region, '|', channel))
   exclude_columns: []

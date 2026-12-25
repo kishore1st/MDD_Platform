@@ -91,5 +91,17 @@ silver:
     mdd.quality_layer: silver
   cluster_by:
   - employee_id
-  transformations: []
+  transformations:
+  - column: full_name_norm
+    type: string
+    comment: Normalized full name - uppercased and trimmed
+    expr: trim(upper(full_name))
+  - column: hire_year
+    type: int
+    comment: Hire year extracted from hire_date
+    expr: cast(substring(cast(hire_date as string), 1, 4) as int)
+  - column: salary_band
+    type: string
+    comment: Salary band - HIGH >= 100000, MID >= 60000, else LOW
+    expr: case when salary >= 100000 then 'HIGH' when salary >= 60000 then 'MID' else 'LOW' end
   exclude_columns: []
