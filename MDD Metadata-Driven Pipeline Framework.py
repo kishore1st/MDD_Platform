@@ -464,6 +464,10 @@ def ingest_bronze_auto(cfg, run_id):
         frames.append(fdf
                       .withColumn("_source_file", F.lit(f["path"]))
                       .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f["modificationTime"] / 1000.0))))
+    if not frames:
+        # every candidate file was rejected pre-parse (e.g. HEADER_MISMATCH) - each
+        # rejection is already logged per file; nothing to write, source run ends clean
+        return
     bdf = frames[0]
     for fr in frames[1:]:
         bdf = bdf.unionByName(fr)
