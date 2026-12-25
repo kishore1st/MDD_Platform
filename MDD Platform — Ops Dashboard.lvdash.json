@@ -345,6 +345,33 @@
         "  source_name,\n",
         "  layer"
       ]
+    },
+    {
+      "name": "header_mismatches",
+      "displayName": "header_mismatches",
+      "config": {
+        "version": "1.1",
+        "source": "SELECT run_id, source_name, file_name, file_header, matched_columns, contract_columns, match_pct, threshold_pct, rejected_ts\nFROM vulcan_mdd.ops.v_header_mismatches\nORDER BY rejected_ts DESC",
+        "dimensions": [
+          {
+            "expr": "source.*"
+          }
+        ],
+        "measures": [
+          {
+            "name": "mismatches_last_24h",
+            "expr": "COUNT(*) FILTER (WHERE rejected_ts >= current_timestamp() - INTERVAL 24 HOURS)",
+            "displayName": "Mismatches (last 24h)",
+            "comment": "Rolling 24-hour rejection count; mirrors the SQL alert window."
+          },
+          {
+            "name": "count",
+            "expr": "COUNT(*)",
+            "displayName": "Count",
+            "comment": "Represents the total number of rows in the dataset. Use this measure to count all"
+          }
+        ]
+      }
     }
   ],
   "pages": [
@@ -3170,7 +3197,7 @@
           "position": {
             "x": 0,
             "y": 0,
-            "width": 6,
+            "width": 12,
             "height": 2
           }
         },
@@ -3231,7 +3258,7 @@
           "position": {
             "x": 0,
             "y": 2,
-            "width": 3,
+            "width": 6,
             "height": 8
           }
         },
@@ -3290,9 +3317,9 @@
             }
           },
           "position": {
-            "x": 3,
+            "x": 6,
             "y": 2,
-            "width": 3,
+            "width": 6,
             "height": 8
           }
         },
@@ -3525,12 +3552,230 @@
           "position": {
             "x": 0,
             "y": 10,
-            "width": 6,
+            "width": 12,
             "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "cHdrMismatch",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "header_mismatches",
+                  "fields": [
+                    {
+                      "name": "measure(mismatches_last_24h)",
+                      "expression": "MEASURE(`mismatches_last_24h`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "showDescription": false,
+                "title": {
+                  "fields": [],
+                  "value": "Header Mismatches (last 24h)"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "target": {
+                  "fieldName": "measure(mismatches_last_24h)",
+                  "displayName": "mismatches"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 16,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "tblHdrMismatch",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "header_mismatches",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "source_name",
+                      "expression": "`source_name`"
+                    },
+                    {
+                      "name": "file_name",
+                      "expression": "`file_name`"
+                    },
+                    {
+                      "name": "match_pct",
+                      "expression": "`match_pct`"
+                    },
+                    {
+                      "name": "threshold_pct",
+                      "expression": "`threshold_pct`"
+                    },
+                    {
+                      "name": "rejected_ts",
+                      "expression": "`rejected_ts`"
+                    },
+                    {
+                      "name": "file_header",
+                      "expression": "`file_header`"
+                    },
+                    {
+                      "name": "matched_columns",
+                      "expression": "`matched_columns`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "showDescription": false,
+                "title": {
+                  "fields": [],
+                  "value": "Header Mismatches — most recent rejections first"
+                }
+              },
+              "rowsPerPage": 10,
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "run_id",
+                    "useForSearch": false,
+                    "displayName": "Run",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "source_name",
+                    "useForSearch": true,
+                    "displayName": "Source",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "file_name",
+                    "useForSearch": true,
+                    "displayName": "File",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "match_pct",
+                    "format": {
+                      "format": "0.0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Match %",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "threshold_pct",
+                    "format": {
+                      "format": "0.0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Threshold %",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "rejected_ts",
+                    "useForSearch": false,
+                    "displayName": "Rejected At",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "file_header",
+                    "useForSearch": true,
+                    "displayName": "File Header",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "matched_columns",
+                    "useForSearch": false,
+                    "displayName": "Matched Columns",
+                    "actions": {
+                      "hover": {
+                        "type": "tooltip",
+                        "tooltipTemplate": "{{ @ }}"
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 12,
+            "height": 10
           }
         }
       ],
-      "pageType": "PAGE_TYPE_CANVAS"
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
     },
     {
       "name": "pgPii",

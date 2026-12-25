@@ -2,6 +2,8 @@
 -- MDD Platform — Ops layer (catalog mdd_platform, schema ops)
 -- Portable DDL bundle generated 2026-11-02 from workspace
 -- dbc-16f873ab-edf2.cloud.databricks.com (o=4160105711209837)
+-- UPDATE 2026-12-25: + audit.header_mismatches + ops.v_header_mismatches (23rd ops
+--   view — CSV header-contract rejection forensics)
 --
 -- PURPOSE: recreate the ops view layer that powers the dashboard
 --          "MDD Platform — Ops Dashboard" (which queries ONLY these views).
@@ -150,6 +152,36 @@ TBLPROPERTIES (
   'delta.parquet.format.version.afe.internal' = '2.12.0')
 ;
 
+-- ---------- mdd_platform.audit.header_mismatches ----------
+-- (header-contract rejection forensics; written best-effort by the framework's
+--  CSV pre-parse guard — CREATE TABLE IF NOT EXISTS on first rejection)
+CREATE TABLE mdd_platform.audit.header_mismatches (
+  run_id STRING COLLATE UTF8_BINARY,
+  source_name STRING COLLATE UTF8_BINARY,
+  file_name STRING COLLATE UTF8_BINARY,
+  file_header STRING COLLATE UTF8_BINARY,
+  matched_columns STRING COLLATE UTF8_BINARY,
+  contract_columns STRING COLLATE UTF8_BINARY,
+  match_pct DOUBLE,
+  threshold_pct DOUBLE,
+  rejected_ts TIMESTAMP)
+USING delta
+DEFAULT COLLATION UTF8_BINARY
+CLUSTER BY AUTO
+TBLPROPERTIES (
+  'delta.checkpointPolicy' = 'v2',
+  'delta.enableDeletionVectors' = 'true',
+  'delta.enableRowTracking' = 'true',
+  'delta.feature.appendOnly' = 'supported',
+  'delta.feature.deletionVectors' = 'supported',
+  'delta.feature.invariants' = 'supported',
+  'delta.feature.rowTracking' = 'supported',
+  'delta.feature.v2Checkpoint' = 'supported',
+  'delta.parquet.compression.codec' = 'zstd',
+  'delta.parquet.format.version' = '2.12.0',
+  'delta.parquet.format.version.afe.internal' = '2.12.0')
+;
+
 -- ==========================================================================
 -- Section B: ops views (dependency-ordered; referenced views come first)
 -- ==========================================================================
@@ -207,6 +239,24 @@ SELECT source_name, last_bronze_ingest, last_silver_merge,
        WHEN (unix_timestamp(current_timestamp())-unix_timestamp(last_bronze_ingest))/3600.0 < 24 THEN 'stale'
        ELSE 'critical' END AS freshness_status
 FROM base
+;
+
+-- ---------- mdd_platform.ops.v_header_mismatches ----------
+  depends on: mdd_platform.audit.header_mismatches
+CREATE OR REPLACE VIEW mdd_platform.ops.v_header_mismatches (
+  run_id,
+  source_name,
+  file_name,
+  file_header,
+  matched_columns,
+  contract_columns,
+  match_pct,
+  threshold_pct,
+  rejected_ts)
+DEFAULT COLLATION UTF8_BINARY
+WITH SCHEMA COMPENSATION
+AS SELECT run_id, source_name, file_name, file_header, matched_columns, contract_columns, match_pct, threshold_pct, rejected_ts
+FROM mdd_platform.audit.header_mismatches
 ;
 
 -- ---------- mdd_platform.ops.v_job_cost ----------

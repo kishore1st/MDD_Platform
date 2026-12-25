@@ -21,6 +21,12 @@ Ground truth: the bundle repo's README.md. This file mirrors the as-built runboo
 
 Deploys 10 jobs, 15 notebooks, the 8-page Ops Dashboard, 4 alerts (paused), and bundle assets to `/Workspace/MDD_DataPlatform` - all bound to the client catalog from the first run (every job task passes `catalog_name`; nothing needs post-deploy patching).
 
+**Step 3.5 - Sync pipeline configs (~2 min).** `databricks bundle run mdd_config_loader -t prod`
+
+- MERGEs the bundle's YAML configs into the control table right after deploy (idempotent), so promoted contract changes (new columns, thresholds, exception rules such as `min_header_match_pct`) take effect immediately instead of at the next hourly orchestration run or file-arrival trigger.
+- Newer bundles run this automatically as a deploy step in `databricks.yml`; run the command manually to verify or to sync without a full deploy.
+- Gate UAT promotions with the Schema Evolution Runbook in REVIEW mode (expect "no drift").
+
 **Step 4 - Bootstrap (~15 min).** `databricks bundle run mdd_target_setup -t prod`
 
 - Creates catalog + schemas (audit, bronze, config, landing, quarantine, silver, ops) + volumes (config_files, checkpoints, source_files) - all IF NOT EXISTS, idempotent.
@@ -33,7 +39,7 @@ Deploys 10 jobs, 15 notebooks, the 8-page Ops Dashboard, 4 alerts (paused), and 
 
 **Step 6 - Smoke test (~10 min).** `databricks bundle run mdd_target_smoke_test -t prod`. Uploads sample landing files, runs one pipeline pass, re-runs the ops-view builders, and verifies 13 checks (run_log all-success, silver rows > 0, PII masks live, ops + metric views queryable, dashboard dataset SQL executes). All must print PASS.
 
-**Step 7 - Go live (~5 min).** Unpause the 4 MDD alerts; open the Ops Dashboard (first File Lifecycle render takes 1-2 min - it scans the landing volume). Hourly orchestration, 02:00 UTC maintenance, 03:00 UTC ops-view refresh deploy UNPAUSED and start immediately.
+**Step 7 - Go live (~5 min).** Unpause the 4 MDD alerts; open the Ops Dashboard (first File Lifecycle render takes 1-2 min - it scans the landing volume). Hourly orchestration, 02:00 UTC maintenance, 03:00 UTC ops-view refresh deploy UNPAUSED and start immediately. Optionally add the header-mismatch rejection alert (hourly; condition: `audit.header_mismatches` rejections in the last 24h >= 1) - the reference deployment runs it alongside the 4 bundle alerts; note its 24h window keeps re-alerting hourly until rejections age out (a 1h window is the low-noise alternative).
 
 **Step 8 - Onboard the client's datasets.** Author a YAML per source, drop it into `/Volumes/<catalog>/config/config_files/`, drop the files into `/Volumes/<catalog>/landing/source_files/<source>/`. The next orchestration run auto-loads the config (config-sync task) and ingests the files. Zero code changes, forever.
 

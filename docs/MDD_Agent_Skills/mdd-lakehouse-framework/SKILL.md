@@ -5,11 +5,11 @@ description: Build, onboard, and extend the MDD metadata-driven lakehouse platfo
 
 # MDD Metadata-Driven Lakehouse Framework
 
-A proven, production-audited pattern (verified E2E on 8 sources, incl. SCD2, transformations, exclusions, PII masking, schema evolution). One YAML config per source drives the whole lifecycle; **no code changes to add a source**.
+A proven, production-audited pattern (verified E2E on 7 multi-format sources, incl. SCD2, transformations, exclusions, PII masking, schema evolution, header-contract verification). **One universal YAML per source** drives the whole lifecycle — a source's landing folder may mix CSV/JSON/XML/Excel/Parquet and lands in ONE bronze/silver/quarantine set; **no code changes to add a source**.
 
 ## Platform map
 
-- Catalog `mdd_platform`; schemas: `config` (control table `pipeline_configs` + volumes `config_files`/`checkpoints`), `bronze`, `silver`, `quarantine`, `audit` (`run_log`, `dq_metrics`, `silver_watermarks`), `ops` (union views + costing views + metric view).
+- Catalog `mdd_platform`; schemas: `config` (control table `pipeline_configs` + volumes `config_files`/`checkpoints`), `bronze`, `silver`, `quarantine`, `audit` (`run_log`, `dq_metrics`, `silver_watermarks`, `header_mismatches`), `ops` (union views + costing views + metric views, incl. `v_header_mismatches` rejection forensics).
 - Core notebooks: **MDD Metadata-Driven Pipeline Framework** (the hourly pipeline), **MDD Config Loader** (config load + PII governance), **MDD Schema Evolution Runbook**, **MDD On-Demand Runbook** (single-source load / rebuild), **MDD Ops View Builders** (nightly view regen), **MDD Platform Maintenance** (OPTIMIZE+VACUUM).
 - Full artifact catalog with stage tables and live evidence: `/Workspace/MDD_DataPlatform/MDD_Platform_Artifact_Catalog_and_Architecture.md` — read it first when working in the workspace that has it.
 
@@ -37,8 +37,8 @@ A proven, production-audited pattern (verified E2E on 8 sources, incl. SCD2, tra
 ```yaml
 source_name: src_010_example
 source_path: /Volumes/<cat>/landing/source_files/src_010_example
-format: csv                # csv | json (see "New source formats")
-options: {header: 'true', delimiter: ','}
+format: csv                # any landed format (see "Source formats (universal YAML)")
+options: {header: 'true', delimiter: 'auto'}   # 'auto' sniffs CSV delimiters; multiLine (array JSON), header_rows (Excel), row_tag (XML) tune the reader
 columns:                  # declared columns; bronze stores all as STRING
 - {name: customer_id, type: string, length: 20}
 business_keys: [customer_id]
@@ -48,6 +48,10 @@ quality_rules:            # evaluated post-transformation
 - {name: email_format, rule: regex, column: email, pattern: '^...$'}
 - {name: amount_range, rule: range, column: amount, min: 0.0, max: 100000.0}
 - {name: status_allowed, rule: allowed, column: status, values: [pending, shipped]}
+bronze:
+  exception_rules:            # ingestion guards (all optional; defaults shown)
+    min_header_match_pct: 75.0   # CSV header-contract threshold - below it the file is rejected BEFORE parsing
+    max_rescued_pct: 25.0        # rescued-rows share guard (on_exceed: warn | fail)
 silver:
   merge_strategy: scd1    # scd1 | scd2 | scd1+scd2
   transformations:         # whitelisted exprs only; target must not collide with an existing column
@@ -61,8 +65,9 @@ Never hand-edit tables or YAML out-of-band. Use the **Schema Evolution Runbook**
 
 ## New source formats
 
-- **JSON — native.** Set `format: json` (+ options if needed). Auto Loader handles schema inference; everything else in the framework is unchanged. Bronze still lands STRING — silver type enforcement applies as usual.
-- **Excel — needs a conversion step** (Auto Loader does not read .xlsx). Preferred pattern: a small converter task (e.g. pandas/openpyxl) writes each sheet to CSV in the source's landing folder; the MDD YAML stays `format: csv` with `options: {header: 'true'}`. Keep the converter outside the framework — the landing-folder contract is what matters. This pattern is recommended, not yet proven in this platform.
+- **One YAML accepts every landed format.** Reader `options` do the work: `delimiter: 'auto'` (sniffs CSV delimiters), `multiLine: 'true'` (array-wrapped JSON), `header_rows: <n>` (Excel pre-header rows), `row_tag: <element>` (row-oriented XML). Mixed CSV+JSON+Parquet folders proven E2E into one bronze/silver/quarantine set per source.
+- **CSV header-contract verification (dollars-saving guard).** Before parsing, each file's header tokens are matched against the declared `columns` as a case-insensitive, position-independent SET. Below `bronze.exception_rules.min_header_match_pct` (default 75.0) the file is rejected BEFORE parsing — no compute spent — leaving a `[HEADER_MISMATCH]` `run_log` row (other files in the source still process; if all are rejected the stage exits cleanly) plus a forensic row in `audit.header_mismatches` (file header line, matched/contract columns, match %, threshold). At/above threshold the CSV is read NAME-ALIGNED: a generic `c_0..c_n` schema sized to the actual header width, projected by column name (missing → NULL, extras ignored) — shuffled/reordered headers map correctly. Headerless files keep the legacy positional read.
+- **Converter pattern — fallback only** for layouts Auto Loader cannot read (exotic multi-sheet Excel, deeply nested XML): convert to CSV/JSON Lines upstream of the landing folder. The landing-folder contract still wins.
 - **Databases — land files, keep the framework unchanged.** Options in order of preference: (a) a managed **Lakeflow Connect** ingestion pipeline writing into a UC volume/landing path (reuses the same drop-folder contract; handles credentials/CDC extraction), (b) external export (Airflow/Glue/JDBC job) to the landing volume as CSV/JSON, (c) Lakehouse Federation for query-only sources that must NOT be materialized (do not push batch ingestion through federation). Once data lands as files, the existing YAML/DQ/PII/SCD machinery applies unchanged.
 
 ## Ops & governance quick facts
@@ -70,8 +75,10 @@ Never hand-edit tables or YAML out-of-band. Use the **Schema Evolution Runbook**
 - PII masking is read-time (UC column masks): every read of silver/quarantine/history PII columns returns masked values; the pipeline is unaffected (hash-based merges, bronze raw).
 - Governed `pii` tag key allows only `email`/`phone`; all PII columns also get `pii_type` + `sensitivity=high`.
 - Ops union views are generated from the control table — re-run builders after onboarding.
-- Alerts: watermark staleness (>2h), DQ quarantine rate (>5%/24h), run failures, bronze rescue warnings.
+- Alerts: watermark staleness (>2h), DQ quarantine rate (>5%/24h), run failures, bronze rescue warnings. Header-mismatch rejections additionally trip the bronze rescue-warnings alert and a dedicated hourly rejection alert in the reference workspace; they are visible via `ops.v_header_mismatches` and the dashboard's Schema Drift & Rescue page.
 
 ## Deployment
 
 The platform exports as a Declarative Automation Bundle (databricks.yml + resources/): Deploy Prep captures views/configs; Target Setup provisions a new workspace; Target Smoke Test verifies; Target Cleanup tears down. Job IDs are workspace-specific — resolve jobs by **name** in code (see the costing views fix), never hardcode IDs. **Multi-client:** the bundle takes a `catalog_name` variable (default `mdd_platform`) — deploy with `--var catalog_name=<client_catalog>`. Target Setup creates the catalog under that name and substitutes it (plus the target job IDs) into the YAML configs, captured views, metric views, every deployed notebook, and the Ops Dashboard file; alert queries use `${var.catalog_name}` natively. Run `bundle validate` from an exported local checkout (`workspace export-dir` produces the `.py` notebook sources the job tasks reference).
+
+Deploy-time config sync: the deploy workflow runs the config loader immediately after `bundle deploy` (`databricks.yml` deploy step; README Step 3.5), so promoted YAML contract changes reach the control table at deploy time instead of at the next hourly orchestration run.
