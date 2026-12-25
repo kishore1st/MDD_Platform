@@ -399,27 +399,68 @@ def ingest_bronze_auto(cfg, run_id):
             raise Exception(f"{f['path']}: unsupported file type {ext or '(no extension)'} - "
                             f"whitelisted: .csv .xlsx .xls .json .jsonl .ndjson .xml .parquet")
         d, header = sniff_delimiter(f["path"])
-        # vendor trailing delimiter: the header carries one delimiter per configured
-        # column (n_cols delimiters -> n_cols+1 tokens) instead of n_cols-1; the pad
-        # field absorbs the extra empty token so rows are not flagged as rescued.
-        # Works for every delimiter incl. tab; more-than-one extra column still rescues.
-        trailing = bool(header) and header.count(d) == n_cols
-        parse_schema = schema
-        if trailing:
-            # temporary extra field absorbs the trailing token so rows are not flagged
-            parse_schema = StructType(schema.fields[:-1]
-                                      + [StructField("_trailing_pad", StringType()),
-                                         StructField("_rescued_data", StringType())])
-        reader = (spark.read.format("csv").schema(parse_schema)
-                  .option("mode", "PERMISSIVE")
-                  .option("columnNameOfCorruptRecord", "_rescued_data")
-                  .option("header", "true")
-                  .option("delimiter", d))
-        for k, v in opts.items():
-            reader = reader.option(k, v)
-        fdf = reader.load(f["path"])
-        if trailing:
-            fdf = fdf.drop("_trailing_pad")
+        # ---- header verification wrapper (one 4KB head read; saves the full parse) ----
+        # A wrong file dropped in the folder (different feed/source) would otherwise be
+        # fully parsed only to rescue most rows - compute burned for garbage. The
+        # wrapper compares the header tokens to the contract column NAMES as a
+        # case-insensitive, position-independent SET: match below threshold
+        # (bronze.exception_rules.min_header_match_pct, default 75) stops the file
+        # BEFORE parsing - a failed run_log row, zero bronze work, and the source's
+        # OTHER files still process. At/above threshold the CSV read is NAME-ALIGNED
+        # (same semantics as Excel/JSON/XML): contract columns map by header name,
+        # columns absent from the header become NULL, extra header columns are
+        # ignored - so a shuffled-but-matching header maps correctly instead of the
+        # legacy positional mis-mapping. Headerless files keep the positional read.
+        ex2 = (cfg.get("bronze") or {}).get("exception_rules") or {}
+        thr = float(ex2.get("min_header_match_pct", 75.0))
+        toks = [t.strip().strip(chr(34)).strip(chr(39)).lower() for t in header.split(d)] if header else []
+        want = [c["name"] for c in cfg["columns"]]
+        want_l = {c.lower() for c in want}
+        pct = (100.0 * len({t for t in toks if t in want_l}) / len(want_l)) if want_l else 100.0
+        if toks and pct < thr:
+            _msg = (f"[HEADER_MISMATCH] header match {pct:.1f}% < min_header_match_pct "
+                    f"{thr:.1f}% - file rejected BEFORE parsing (no compute spent on it). "
+                    f"Contract columns: {", ".join(want)}. Remove the file or fix its header.")
+            spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+              (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+               rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+              VALUES ('{run_id}', '{cfg["source_name"]}', 'bronze', 'failed', NULL, NULL, NULL,
+              NULL, NULL, {_q(_msg)}, timestamp'{start_ts}', current_timestamp(), {_q(f["path"])})""")
+            continue
+        if toks:
+            # name-aligned read: generic positional columns sized to the ACTUAL header
+            # width, then projected to the contract BY NAME. A vendor trailing
+            # delimiter is just one extra (ignored) generic column, so the old
+            # _trailing_pad special case is unnecessary; rows wider than the header
+            # still rescue. Missing contract columns -> NULL (silver DQ catches).
+            gen = StructType([StructField(f"c_{i}", StringType()) for i in range(len(toks))]
+                             + [StructField("_rescued_data", StringType())])
+            reader = (spark.read.format("csv").schema(gen)
+                      .option("mode", "PERMISSIVE")
+                      .option("columnNameOfCorruptRecord", "_rescued_data")
+                      .option("header", "true")
+                      .option("delimiter", d))
+            for k, v in opts.items():
+                reader = reader.option(k, v)
+            fdf = reader.load(f["path"])
+            idx = {}
+            for i, t in enumerate(toks):
+                idx.setdefault(t, i)
+            picks = [F.col(f"c_{idx[c['name'].lower()]}").alias(c["name"])
+                     for c in cfg["columns"] if c["name"].lower() in idx]
+            picks += [F.lit(None).cast("string").alias(c["name"])
+                      for c in cfg["columns"] if c["name"].lower() not in idx]
+            fdf = fdf.select(*picks, "_rescued_data")
+        else:
+            # legacy positional read for headerless files: contract order assumed
+            reader = (spark.read.format("csv").schema(schema)
+                      .option("mode", "PERMISSIVE")
+                      .option("columnNameOfCorruptRecord", "_rescued_data")
+                      .option("header", "true")
+                      .option("delimiter", d))
+            for k, v in opts.items():
+                reader = reader.option(k, v)
+            fdf = reader.load(f["path"])
         frames.append(fdf
                       .withColumn("_source_file", F.lit(f["path"]))
                       .withColumn("_file_mtime", F.lit(datetime.datetime.fromtimestamp(f["modificationTime"] / 1000.0))))
