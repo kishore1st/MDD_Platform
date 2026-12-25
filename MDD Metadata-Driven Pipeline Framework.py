@@ -418,14 +418,31 @@ def ingest_bronze_auto(cfg, run_id):
         want_l = {c.lower() for c in want}
         pct = (100.0 * len({t for t in toks if t in want_l}) / len(want_l)) if want_l else 100.0
         if toks and pct < thr:
+            matched_cols = [c for c in want if c.lower() in set(toks)]
             _msg = (f"[HEADER_MISMATCH] header match {pct:.1f}% < min_header_match_pct "
                     f"{thr:.1f}% - file rejected BEFORE parsing (no compute spent on it). "
-                    f"Contract columns: {", ".join(want)}. Remove the file or fix its header.")
+                    f"Contract columns: {", ".join(want)}. "
+                    f"Matched: {", ".join(matched_cols) if matched_cols else "(none)"}. "
+                    f"File header: {header[:400]}. Remove the file or fix its header.")
             spark.sql(f"""INSERT INTO {CAT}.audit.run_log
               (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
                rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
               VALUES ('{run_id}', '{cfg["source_name"]}', 'bronze', 'failed', NULL, NULL, NULL,
               NULL, NULL, {_q(_msg)}, timestamp'{start_ts}', current_timestamp(), {_q(f["path"])})""")
+            # structured forensic record for future-proof alerting/analytics. Best-effort:
+            # the enriched run_log row above already carries every fact, so a DDL or
+            # permission failure here must never break ingestion.
+            try:
+                spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.header_mismatches (
+                    run_id STRING, source_name STRING, file_name STRING, file_header STRING,
+                    matched_columns STRING, contract_columns STRING, match_pct DOUBLE,
+                    threshold_pct DOUBLE, rejected_ts TIMESTAMP)""")
+                spark.sql(f"""INSERT INTO {CAT}.audit.header_mismatches
+                  VALUES ('{run_id}', '{cfg["source_name"]}', {_q(f["path"])}, {_q(header[:4000])},
+                  {_q(", ".join(matched_cols))}, {_q(", ".join(want))}, {pct}, {thr},
+                  current_timestamp())""")
+            except Exception as _he:
+                pass
             continue
         if toks:
             # name-aligned read: generic positional columns sized to the ACTUAL header
