@@ -1,0 +1,95 @@
+source_name: products
+source_path: /Volumes/Vulcan_MDD/landing/source_files/products
+format: csv
+options:
+  header: 'true'
+  delimiter: auto
+  multiLine: 'true'
+  header_rows: 1
+  row_tag: product
+description: 'Product catalog (3-level hierarchy denormalized per row). UNIVERSAL source: accepts csv, xlsx (first sheet),
+  json/jsonl, xml (<product> row elements), parquet drops - all land in the same bronze/silver/quarantine.'
+columns:
+- name: productkey
+  type: string
+  length: 10
+  comment: Business key - product code
+- name: product_name
+  type: string
+  length: 150
+  comment: Product name
+- name: category_id
+  type: string
+  length: 10
+  comment: Level 1 - category code
+- name: category_name
+  type: string
+  length: 60
+  comment: Level 1 - category name
+- name: subcategory_id
+  type: string
+  length: 10
+  comment: Level 2 - subcategory code
+- name: subcategory_name
+  type: string
+  length: 60
+  comment: Level 2 - subcategory name
+- name: list_price
+  type: decimal(10,2)
+  comment: List price
+- name: unit_cost
+  type: decimal(10,2)
+  comment: Unit cost
+- name: active
+  type: string
+  length: 10
+  comment: Active flag (true/false)
+- name: launch_date
+  type: date
+  format: yyyy-MM-dd
+  comment: Launch date (yyyy-MM-dd)
+business_keys:
+- productkey
+pii_columns: {}
+quality_rules:
+- name: productkey_not_null
+  rule: not_null
+  column: productkey
+- name: list_price_range
+  rule: range
+  column: list_price
+  min: 1.0
+  max: 100000.0
+- name: active_allowed
+  rule: allowed
+  column: active
+  values:
+  - true
+  - false
+bronze:
+  target_table: Vulcan_MDD.bronze.products
+  comment: Raw landing zone for products - untyped strings with rescue
+  partition_by:
+  - _ingest_date
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: bronze
+  exception_rules:
+    max_rescued_pct: 15
+    on_exceed: warn
+quarantine_action: route_and_log
+merge_strategy: scd1
+silver:
+  target_table: Vulcan_MDD.silver.products
+  comment: Conformed products - typed, deduped, DQ-filtered
+  business_keys:
+  - productkey
+  merge_keys:
+  - productkey
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: silver
+  cluster_by:
+  - productkey
+  transformations: []
+  exclude_columns: []

@@ -1,0 +1,108 @@
+source_name: offers
+source_path: /Volumes/Vulcan_MDD/landing/source_files/offers
+format: csv
+options:
+  header: 'true'
+  delimiter: auto
+  multiLine: 'true'
+  header_rows: 1
+  row_tag: offer
+description: 'Promotions and offers feed. UNIVERSAL source: accepts csv, xlsx (first sheet), json/jsonl, xml (<offer> row
+  elements), parquet drops - all land in the same bronze/silver/quarantine.'
+columns:
+- name: offer_id
+  type: string
+  length: 12
+  comment: Business key - promotion code
+- name: offer_name
+  type: string
+  length: 120
+  comment: Offer display name
+- name: offer_type
+  type: string
+  length: 20
+  comment: Offer type
+- name: product_category
+  type: string
+  length: 60
+  comment: Product category the offer applies to
+- name: discount_pct
+  type: decimal(5,2)
+  comment: Percent discount (nullable for flat offers)
+- name: discount_amt
+  type: decimal(10,2)
+  comment: Flat discount amount (nullable for percent offers)
+- name: min_order_value
+  type: decimal(10,2)
+  comment: Minimum order value to qualify
+- name: start_date
+  type: date
+  format: yyyy-MM-dd
+  comment: Offer start (yyyy-MM-dd)
+- name: end_date
+  type: date
+  format: yyyy-MM-dd
+  comment: Offer end (yyyy-MM-dd)
+- name: channel
+  type: string
+  length: 10
+  comment: Sales channel
+- name: terms
+  type: string
+  length: 500
+  comment: Terms and conditions
+business_keys:
+- offer_id
+pii_columns: {}
+quality_rules:
+- name: offer_id_not_null
+  rule: not_null
+  column: offer_id
+- name: discount_pct_range
+  rule: range
+  column: discount_pct
+  min: 0.0
+  max: 100.0
+- name: offer_type_allowed
+  rule: allowed
+  column: offer_type
+  values:
+  - PERCENT_OFF
+  - FLAT_OFF
+  - BOGO
+  - COUPON
+  - CLEARANCE
+- name: channel_allowed
+  rule: allowed
+  column: channel
+  values:
+  - ONLINE
+  - STORE
+  - BOTH
+bronze:
+  target_table: Vulcan_MDD.bronze.offers
+  comment: Raw landing zone for offers - untyped strings with rescue
+  partition_by:
+  - _ingest_date
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: bronze
+  exception_rules:
+    max_rescued_pct: 15
+    on_exceed: warn
+quarantine_action: route_and_log
+merge_strategy: scd1
+silver:
+  target_table: Vulcan_MDD.silver.offers
+  comment: Conformed offers - typed, deduped, DQ-filtered
+  business_keys:
+  - offer_id
+  merge_keys:
+  - offer_id
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: silver
+  cluster_by:
+  - offer_id
+  transformations: []
+  exclude_columns: []

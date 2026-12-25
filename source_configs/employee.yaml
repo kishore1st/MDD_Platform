@@ -1,0 +1,95 @@
+source_name: employee
+source_path: /Volumes/Vulcan_MDD/landing/source_files/employee
+format: csv
+options:
+  header: 'true'
+  delimiter: auto
+  multiLine: 'true'
+  header_rows: 1
+  row_tag: employee
+description: 'HR employee master. UNIVERSAL source: accepts csv, xlsx (first sheet), json/jsonl, xml (<employee> row elements),
+  parquet drops - all land in the same bronze/silver/quarantine. PII masking on email and phone.'
+columns:
+- name: employee_id
+  type: string
+  length: 10
+  comment: Business key - employee number
+- name: full_name
+  type: string
+  length: 100
+  comment: Employee full name
+- name: email
+  type: string
+  length: 150
+  comment: 'Work email (PII: email)'
+- name: phone
+  type: string
+  length: 20
+  comment: 'Contact phone (PII: phone)'
+- name: hire_date
+  type: date
+  format: d/M/yyyy
+  comment: Hire date (dd/MM/yyyy)
+- name: salary
+  type: decimal(10,2)
+  comment: Annual base salary
+- name: department_id
+  type: string
+  length: 10
+  comment: FK to departments
+- name: job_title
+  type: string
+  length: 100
+  comment: Job title
+- name: status
+  type: string
+  length: 20
+  comment: Employment status
+business_keys:
+- employee_id
+pii_columns:
+  email: email
+  phone: phone
+quality_rules:
+- name: employee_id_not_null
+  rule: not_null
+  column: employee_id
+- name: salary_range
+  rule: range
+  column: salary
+  min: 25000.0
+  max: 250000.0
+- name: status_allowed
+  rule: allowed
+  column: status
+  values:
+  - ACTIVE
+  - ON_LEAVE
+  - TERMINATED
+bronze:
+  target_table: Vulcan_MDD.bronze.employee
+  comment: Raw landing zone for employee - untyped strings with rescue
+  partition_by:
+  - _ingest_date
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: bronze
+  exception_rules:
+    max_rescued_pct: 15
+    on_exceed: warn
+quarantine_action: route_and_log
+merge_strategy: scd1
+silver:
+  target_table: Vulcan_MDD.silver.employee
+  comment: Conformed employee - typed, deduped, DQ-filtered
+  business_keys:
+  - employee_id
+  merge_keys:
+  - employee_id
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: silver
+  cluster_by:
+  - employee_id
+  transformations: []
+  exclude_columns: []

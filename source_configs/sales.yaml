@@ -1,0 +1,102 @@
+source_name: sales
+source_path: /Volumes/Vulcan_MDD/landing/source_files/sales
+format: csv
+options:
+  header: 'true'
+  delimiter: auto
+  multiLine: 'true'
+  header_rows: 1
+  row_tag: sale
+description: 'Sales fact. UNIVERSAL source: accepts csv, xlsx (first sheet), json/jsonl, xml (<sale> row elements), parquet
+  drops - all land in the same bronze/silver/quarantine. Composite business keys.'
+columns:
+- name: txn_date
+  type: date
+  format: yyyy-MM-dd
+  comment: Transaction date (yyyy-MM-dd)
+- name: employee_key
+  type: string
+  length: 10
+  comment: FK to employee
+- name: product_key
+  type: string
+  length: 10
+  comment: FK to products
+- name: promotion_key
+  type: string
+  length: 12
+  comment: FK to offers (PROMO code)
+- name: order_qty
+  type: decimal(6,0)
+  comment: Units ordered
+- name: sales_amt
+  type: decimal(14,2)
+  comment: Gross sales amount
+- name: expenses
+  type: decimal(12,2)
+  comment: Operating expenses
+- name: shipping_charges
+  type: decimal(10,2)
+  comment: Shipping charges
+- name: region
+  type: string
+  length: 10
+  comment: Sales region
+- name: channel
+  type: string
+  length: 10
+  comment: Sales channel
+business_keys:
+- txn_date
+- employee_key
+- product_key
+- promotion_key
+pii_columns: {}
+quality_rules:
+- name: sales_amt_not_null
+  rule: not_null
+  column: sales_amt
+- name: sales_amt_range
+  rule: range
+  column: sales_amt
+  min: 0.0
+  max: 1000000.0
+- name: order_qty_range
+  rule: range
+  column: order_qty
+  min: 1.0
+  max: 100.0
+bronze:
+  target_table: Vulcan_MDD.bronze.sales
+  comment: Raw landing zone for sales - untyped strings with rescue
+  partition_by:
+  - _ingest_date
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: bronze
+  exception_rules:
+    max_rescued_pct: 15
+    on_exceed: warn
+quarantine_action: route_and_log
+merge_strategy: scd1
+silver:
+  target_table: Vulcan_MDD.silver.sales
+  comment: Conformed sales - typed, deduped, DQ-filtered
+  business_keys:
+  - txn_date
+  - employee_key
+  - product_key
+  - promotion_key
+  merge_keys:
+  - txn_date
+  - employee_key
+  - product_key
+  - promotion_key
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: silver
+  cluster_by:
+  - employee_key
+  - product_key
+  transformations: []
+  exclude_columns: []
