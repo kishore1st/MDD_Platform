@@ -5,8 +5,10 @@
 #   2. cd <this folder after export>
 #   3. databricks bundle validate --strict -t prod
 #   4. databricks bundle deploy -t prod
-#   5. Run the setup job: databricks bundle run mdd_target_setup -t prod
-#   6. Run the smoke test:  databricks bundle run mdd_target_smoke_test -t prod
+#   5. Sync pipeline configs after the deploy (YAML -> pipeline_configs MERGE, idempotent):
+#      databricks bundle run mdd_config_loader -t prod
+#   6. Run the setup job: databricks bundle run mdd_target_setup -t prod
+#   7. Run the smoke test:  databricks bundle run mdd_target_smoke_test -t prod
 # See README.md for the full 1-2 hour runbook.
 
 bundle:

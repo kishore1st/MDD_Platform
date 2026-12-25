@@ -52,6 +52,14 @@ databricks bundle deploy -t prod --var="catalog_name=<client>"
 
 `catalog_name` defaults to `mdd_platform` — override per client. Same for `warehouse_name` if the target warehouse differs from `Starter Warehouse`.
 
+**Step 3.5 — Sync pipeline configs on every deploy (promotions, ~2 min).** Make the config update part of deployment instead of waiting for the hourly `sync_configs` task or the file-arrival trigger. After each `bundle deploy` (bootstrap or V1->V2 promotion), run:
+
+```
+databricks bundle run mdd_config_loader -t prod --var="catalog_name=<client>"
+```
+
+MERGEs every YAML in the target's config volume into `pipeline_configs` (idempotent; PII mask/tag catch-up included). Put the same call in GitHub Actions between the deploy and smoke-test steps. For schema-affecting promotions, gate first with the `MDD Schema Evolution Runbook Job` action `REVIEW` (`dry_run=true` — expect "no drift" across bronze/quarantine/silver/history).
+
 **Step 4 — Bootstrap the target environment (~15 min).**
 
 ```
