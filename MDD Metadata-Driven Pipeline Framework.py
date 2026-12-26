@@ -7,7 +7,7 @@
 # MAGIC %md
 # MAGIC # Metadata-Driven Pipeline Framework (MDD)
 # MAGIC
-# MAGIC **Flow (per pipeline run):** `Control table (active sources) → Auto Loader Reader (cloudFiles + _rescued_data) → Bronze Delta → Quality Rules Engine → Quarantine (failures) + Silver (SCD1/SCD2 MERGE on business keys) → Audit & Observability`
+# MAGIC **Flow (per pipeline run):** `Control table (active sources) → Auto Loader Reader (cloudFiles + _rescued_data) → Bronze Delta → Quality Rules Engine → Quarantine (failures) + Silver (SCD1/SCD2 MERGE on business keys) → Gold (config-driven aggregate marts, exact-replace MERGE on grain) → Audit & Observability`
 # MAGIC
 # MAGIC **Off-run:** `YAML configs (UC Volume) → MDD Config Loader job → control table + PII governance (masks + tags)` — runs when configs or table schemas change, not on every pipeline run.
 # MAGIC
@@ -16,6 +16,8 @@
 # MAGIC - **Landing volume:** `/Volumes/mdd_platform/landing/source_files/<source_name>/` — incoming CSV files
 # MAGIC - **Checkpoints:** `/Volumes/mdd_platform/config/checkpoints/<source_name>` — Auto Loader state (incremental)
 # MAGIC - **Control table:** `mdd_platform.config.pipeline_configs` (active flag drives which sources run)
+# MAGIC - **Gold control table:** `mdd_platform.config.gold_configs` — one row per gold entity (YAMLs with a top-level `entity` key: sources with joins, grain, measures, derived columns)
+# MAGIC - **Gold tables:** `mdd_platform.gold.<entity>` — derived, rebuildable aggregate marts; Stage 4b creates the schema + typed tables defensively
 # MAGIC - **Config loader:** `MDD Config Loader` notebook/job — loads YAMLs into the control table and applies PII governance; runs on config/schema change, not per pipeline run
 # MAGIC - **Audit tables:** `mdd_platform.audit.run_log`, `audit.dq_metrics`, `audit.silver_watermarks`
 # MAGIC
@@ -36,6 +38,8 @@
 # MAGIC ```
 # MAGIC
 # MAGIC Run stages 1→5 in order. Add a new source by dropping a YAML config + a source folder and running the Config Loader job (new sources start active); no code changes needed.
+# MAGIC 
+# MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML (top-level `entity` key: silver `sources` with joins, `grain`, structured `measures` with declared types, whitelisted `derived` expressions, `refresh: full`) into the config volume and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed.
 
 # COMMAND ----------
 
@@ -865,12 +869,160 @@ for cfg in get_active_configs():
 
 # COMMAND ----------
 
-# DBTITLE 1,Stage 4 — PII Governance (tags + masking)
+# DBTITLE 1,Stage 4a — PII Governance (tags + masking)
 # PII governance (mask functions, silver masks/tags incl. SCD2 history, bronze tags) moved to the
 # "MDD Config Loader" notebook/job — triggered on file arrival in the config volume, since it only
 # needs to run when configs or table schemas change, not on every pipeline run.
+# --- Stage 4b: Gold layer (config-driven aggregate marts over silver) ---------------------
+# One YAML per gold entity (top-level 'entity' key) -> one row in config.gold_configs,
+# loaded + validated by the MDD Config Loader. Silver stays the single source of truth;
+# gold is always derived and fully rebuildable. New gold aggregate = YAML only, zero code.
+#   sources:  catalog-relative two-part silver tables + alias.col = alias.col join keys;
+#             optional as_of {ts, from, to} = point-in-time join against an SCD2 history
+#             table (to-col NULL/absent = still-current version).
+#   grain:    the entity's primary key -> MERGE keys (+ liquid clustering on the first keys).
+#   measures: {col: alias.col, agg: sum|count|avg|min|max, as, type} -> typed outputs.
+#   derived:  expressions over grain/measure OUTPUT names (loader whitelist applies).
+#   refresh:  'full' (P1) = exact-replace semantics — upsert on grain + DELETE target rows
+#             no longer present in the sources (NOT MATCHED BY SOURCE DELETE); every run
+#             is idempotent. 'incremental' (affected-groups recompute) is the planned
+#             optimization phase and is rejected by the loader until then.
+# The gold schema and typed target tables are created defensively (IF NOT EXISTS) so a
+# greenfield deployment needs no extra setup step; source tables not created yet defer
+# the entity (same catch-up pattern as the PII loader). Each entity is independently
+# contained: a failure writes a failed run_log row and the remaining entities still run.
 
-# COMMAND ----------
+GOLD_AGG = {"sum", "count", "avg", "min", "max"}
+_GOLD_AGG_TYPE = {"sum": "DOUBLE", "count": "BIGINT", "avg": "DOUBLE", "min": "DOUBLE", "max": "DOUBLE"}
+
+def _gq(c):
+    """Quote a gold column reference as ONE identifier. Gold sources are read with every
+    column renamed to 'alias.col', so join keys and grain/measure refs never collide
+    across tables; a single pair of backticks keeps dotted names from being parsed as
+    struct field access."""
+    return f"`{c}`"
+
+def get_active_gold_configs():
+    """Active gold entity configs from the control table, ordered by entity name.
+    Returns [] when the gold control table does not exist yet (e.g. greenfield before
+    the first Config Loader run) — Stage 4b is then a no-op, bronze/silver unchanged."""
+    if not spark.catalog.tableExists(f"{CAT}.config.gold_configs"):
+        return []
+    return [json.loads(r["config"]) for r in
+            spark.sql(f"SELECT config FROM {CAT}.config.gold_configs WHERE active ORDER BY entity").collect()]
+
+def _gold_src_df(src):
+    """Read one gold source spec: catalog-relative two-part table (silver.sales ->
+    <catalog>.silver.sales — greenfield catalogs stay out of the YAML), every column
+    renamed to 'alias.col' so identical column names across sources stay unambiguous."""
+    parts = str(src["table"]).split(".")
+    al = str(src.get("alias") or parts[1])
+    df = spark.table(f"{CAT}.{parts[0]}.{parts[1]}")
+    return al, df.toDF(*[f"{al}.{c}" for c in df.columns])
+
+def process_gold(cfg, run_id):
+    """Build one gold entity: typed source join -> grain aggregation -> typed projection
+    (cast-first, then derived — same discipline as the silver merge path) -> exact-replace
+    MERGE on the grain (UPDATE / INSERT / NOT MATCHED BY SOURCE DELETE)."""
+    t0 = datetime.datetime.now()
+    ent = cfg["entity"]
+    srcs = cfg.get("sources") or []
+    grain_specs = cfg.get("grain") or []
+    meas = cfg.get("measures") or []
+    ders = cfg.get("derived") or []
+    grain_keys = [str(gc.get("as") or str(gc["col"]).split(".")[-1]) for gc in grain_specs]
+    # deferred (not an error): a source table has not been created yet — normal in a
+    # fresh environment before the first bronze/silver run; the entity builds once its
+    # inputs exist (the PII loader defers missing masks the same way).
+    for s in srcs:
+        parts = str(s["table"]).split(".")
+        if not spark.catalog.tableExists(f"{CAT}.{parts[0]}.{parts[1]}"):
+            spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+              (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+               rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+              SELECT '{run_id}', '{ent}', 'gold', 'success', 0, 0, 0, 0, 0,
+                     'deferred - source table {CAT}.{parts[0]}.{parts[1]} not created yet',
+                     timestamp'{t0}', timestamp'{datetime.datetime.now()}', NULL""")
+            print(f"gold {ent}: deferred (source table {parts[1]} not created yet)")
+            return
+    # base source + left joins (plain key equalities, optionally wrapped in an SCD2
+    # point-in-time/as-of range when as_of {ts, from, to} is configured)
+    _, df = _gold_src_df(srcs[0])
+    for s in srcs[1:]:
+        _, rdf = _gold_src_df(s)
+        cond = None
+        ao = s.get("as_of")
+        if ao:
+            cond = (F.expr(f"{_gq(ao['from'])} <= {_gq(ao['ts'])}") &
+                    (F.expr(f"{_gq(ao['to'])} IS NULL") | F.expr(f"{_gq(ao['ts'])} < {_gq(ao['to'])}")))
+        for c in s.get("join") or []:
+            l, r = [p.strip() for p in str(c).split("=")]
+            eq = F.expr(f"{_gq(l)} = {_gq(r)}")
+            cond = eq if cond is None else (cond & eq)
+        df = df.join(rdf, cond, "left")
+    # aggregate: grain + one untyped output per measure (typing happens in the projection)
+    if meas:
+        agg = df.groupBy(*[F.expr(_gq(gc["col"])) for gc in grain_specs]).agg(*[
+            F.expr(f"{str(m['agg']).lower()}({_gq(m['col'])})").alias(str(m["as"])) for m in meas])
+    else:
+        agg = df.select(*[F.expr(_gq(gc["col"])) for gc in grain_specs]).distinct()
+    # typed projection: grain + measures first, derived on the typed outputs
+    proj = [F.expr(f"cast({_gq(gc['col'])} as {str(gc.get('type') or 'STRING')})")
+                 .alias(str(gc.get("as") or str(gc["col"]).split(".")[-1])) for gc in grain_specs]
+    proj += [F.expr(f"cast({_gq(m['as'])} as {str(m.get('type') or _GOLD_AGG_TYPE[str(m['agg']).lower()])})")
+                  .alias(str(m["as"])) for m in meas]
+    proj += [F.expr(f"cast(({str(d['expr'])}) as {str(d.get('type') or 'DOUBLE')})")
+                  .alias(str(d["as"])) for d in ders]
+    updates = agg.select(*proj)
+    n_read = updates.count()
+    tgt = f"{CAT}.gold.{ent}"
+    # greenfield-safe bootstrap: schema + typed table (runs as the bundle SP in production)
+    try:
+        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CAT}.gold COMMENT 'Gold layer - config-driven aggregate marts over silver (framework Stage 4b)'")
+    except Exception:
+        if not spark.catalog.tableExists(tgt):
+            raise
+    if not spark.catalog.tableExists(tgt):
+        ddl = ",\n      ".join(
+            [f"{str(gc.get('as') or str(gc['col']).split('.')[-1])} {str(gc.get('type') or 'STRING')}" for gc in grain_specs] +
+            [f"{str(m['as'])} {str(m.get('type') or _GOLD_AGG_TYPE[str(m['agg']).lower()])}" for m in meas] +
+            [f"{str(d['as'])} {str(d.get('type') or 'DOUBLE')}" for d in ders])
+        cluster = (f"\n      CLUSTER BY ({', '.join(_gq(k) for k in grain_keys[:2])})"
+                   if grain_keys else "")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {tgt} (\n      {ddl}\n){cluster}")
+    updates.createOrReplaceTempView(f"gold_updates_{ent}")
+    # NULL-safe (<=>) grain keys: NULL-key rows (e.g. a missed dimension join) MERGE
+    # instead of re-INSERTing as duplicates on every run.
+    m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
+        ON {" AND ".join(f"t.{_gq(k)} <=> s.{_gq(k)}" for k in grain_keys)}
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *
+        WHEN NOT MATCHED BY SOURCE THEN DELETE""").collect()[0]
+    n_written = int(m_row["num_affected_rows"])
+    spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+      (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+       rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+      SELECT '{run_id}', '{ent}', 'gold', 'success', {n_read}, {n_written}, 0, 0, 0, NULL,
+             timestamp'{t0}', timestamp'{datetime.datetime.now()}', NULL""")
+    print(f"gold {ent}: {n_written} affected row(s) at grain ({', '.join(grain_keys)})")
+
+# Gold build loop — runs after the silver loop (Stage 3), independently contained per entity.
+_gold_ok, _gold_fail = 0, 0
+for _gcfg in get_active_gold_configs():
+    try:
+        process_gold(_gcfg, run_id)
+        _gold_ok += 1
+    except Exception as e:
+        _gold_fail += 1
+        _emsg = str(e).replace("'", "''")[:2000]
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+          (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+           rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+          SELECT '{run_id}', '{_gcfg.get("entity")}', 'gold', 'failed', 0, 0, 0, 0, 0,
+                 '{_emsg}', timestamp'{datetime.datetime.now()}', timestamp'{datetime.datetime.now()}', NULL""")
+        print(f"gold {_gcfg.get('entity')}: FAILED - {str(e)[:200]}")
+if _gold_ok or _gold_fail:
+    print(f"gold done: {_gold_ok} ok, {_gold_fail} failed")# COMMAND ----------
 
 # DBTITLE 1,Stage 5 — Observability Rollup
 spark.sql(f"""

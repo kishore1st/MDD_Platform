@@ -10,6 +10,7 @@
 # MAGIC 1. **Load/refresh YAML configs** into `mdd_platform.config.pipeline_configs` (idempotent MERGE; reloads never flip the `active` flag).
 # MAGIC 2. **PII governance** — create mask functions, apply tags+masks on silver targets (incl. SCD2 history) **and quarantine tables**, tags on bronze raw columns. Deferred PII (targets not yet created) is caught up on the next loader run.
 # MAGIC 3. **Validate transformation definitions** in YAML before they reach the pipeline.
+# MAGIC 4. **Gold entity configs** — YAMLs with a top-level `entity` key load into `mdd_platform.config.gold_configs` (validated: two-part catalog-relative source tables, join keys, grain, whitelisted aggregate functions and derived expressions).
 
 # COMMAND ----------
 
@@ -30,6 +31,9 @@ def ensure_framework_tables():
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.pipeline_configs (
       source_name STRING, config STRING, business_keys STRING, pii_columns STRING,
       quality_rules STRING, file_path STRING, active BOOLEAN, last_loaded_ts TIMESTAMP)""")
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.gold_configs (
+      entity STRING, config STRING, sources STRING, grain STRING,
+      file_path STRING, active BOOLEAN, last_loaded_ts TIMESTAMP)""")
 
 import re as _re
 # --- Lightweight safety gate for silver.transformations ---------------------------------
@@ -88,25 +92,136 @@ def validate_transformations(cfg):
             raise ValueError(f"{src}: transformation {col}: unknown columns/identifiers {sorted(unknown)}")
     print(f"{src}: {len(t_list)} transformation(s) validated (whitelist OK)")
 
+# --- Gold entity config validation --------------------------------------------------------
+# A gold YAML carries a top-level 'entity' key (vs 'source_name'): one YAML per gold
+# aggregate. Everything structural is validated HERE so the framework can trust the
+# config: catalog-relative two-part source tables (silver.sales -> <catalog>.silver.sales,
+# keeping greenfield catalogs out of the YAML), unique aliases, join conditions as
+# plain alias.col = alias.col equalities, grain/measure refs fully qualified, structured
+# aggregates only (sum/count/avg/min/max), derived expressions over the measure OUTPUT
+# names under the same TFN whitelist as silver transformations.
+GOLD_AGG = {"sum", "count", "avg", "min", "max"}
+_NAME_RE = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TWO_PART_RE = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$")
+
+def _bad(kind, ent, detail):
+    return ValueError(f"gold {ent}: {kind} {detail}")
+
+def validate_gold_entity(cfg):
+    ent = cfg.get("entity")
+    if not ent or not _NAME_RE.fullmatch(ent):
+        raise _bad("entity name", ent, repr(ent))
+    srcs = cfg.get("sources") or []
+    if not srcs:
+        raise _bad("sources", ent, "- at least one source table is required")
+    aliases = set()
+    for s in srcs:
+        t = s.get("table")
+        if not t or not _TWO_PART_RE.fullmatch(str(t)):
+            raise _bad("source table", ent, f"{t!r} must be a two-part catalog-relative name like silver.sales")
+        a = s.get("alias")
+        if not a or not _NAME_RE.fullmatch(str(a)) or a in aliases:
+            raise _bad("source alias", ent, f"{a!r} (must be unique, identifier-only)")
+        aliases.add(a)
+    for i, s in enumerate(srcs):
+        if i == 0:
+            continue
+        ons = s.get("join") or []  # key is 'join' (a bare 'on:' would parse as boolean true in YAML 1.1)
+        if not ons:
+            raise _bad("join", ent, f"source {s['alias']} needs 'join' conditions (alias.col = alias.col)")
+        for c in ons:
+            if ";" in c or "--" in c or "`" in c or _re.search(r"\bselect\b", c, _re.I):
+                raise _bad("join condition", ent, f"forbidden tokens in {c!r}")
+            for side in [p.strip() for p in str(c).split("=")]:
+                if not _TWO_PART_RE.fullmatch(side) or side.split(".")[0] not in aliases:
+                    raise _bad("join side", ent, f"{side!r} must be alias.col with a declared alias")
+        ao = s.get("as_of")
+        if ao:
+            for k in ("ts", "from", "to"):
+                if not _TWO_PART_RE.fullmatch(str(ao.get(k) or "")) or str(ao[k]).split(".")[0] not in aliases:
+                    raise _bad("as_of key", ent, f"{k}={ao.get(k)!r} must be alias.col with a declared alias")
+    grain = cfg.get("grain") or []
+    if not grain:
+        raise _bad("grain", ent, "- at least one grain column is required")
+    outs = set()
+    for gc in grain:
+        col = str(gc.get("col") or "")
+        if not _TWO_PART_RE.fullmatch(col) or col.split(".")[0] not in aliases:
+            raise _bad("grain ref", ent, f"{col!r} must be alias.col with a declared alias")
+        as_ = gc.get("as") or col.split(".")[-1]
+        if not _NAME_RE.fullmatch(str(as_)) or as_ in outs:
+            raise _bad("grain output name", ent, f"{as_!r} (must be unique)")
+        outs.add(as_)
+    for m in cfg.get("measures") or []:
+        col = str(m.get("col") or "")
+        if not _TWO_PART_RE.fullmatch(col) or col.split(".")[0] not in aliases:
+            raise _bad("measure ref", ent, f"{col!r} must be alias.col with a declared alias")
+        if str(m.get("agg") or "").lower() not in GOLD_AGG:
+            raise _bad("measure agg", ent, f"{m.get('agg')!r} not in {sorted(GOLD_AGG)}")
+        if not _NAME_RE.fullmatch(str(m.get("as") or "")) or m.get("as") in outs:
+            raise _bad("measure output name", ent, f"{m.get('as')!r} (must be unique)")
+        outs.add(m["as"])
+    for d in cfg.get("derived") or []:
+        if not _NAME_RE.fullmatch(str(d.get("as") or "")) or d.get("as") in outs:
+            raise _bad("derived output name", ent, f"{d.get('as')!r} (must be unique)")
+        outs.add(d["as"])
+        expr = str(d.get("expr") or "")
+        if ";" in expr or "--" in expr or "`" in expr or _re.search(r"\bselect\b", expr, _re.I):
+            raise _bad("derived expr", ent, d.get("as") + " - forbidden tokens")
+        fns = {m.lower() for m in _re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", expr)}
+        badf = fns - TFN_ALLOW
+        if badf:
+            raise _bad("derived expr", ent, d["as"] + f" - functions not allowed {sorted(badf)}")
+        bare = _re.sub(r"'[^']*'", "''", expr)
+        idents = set(_re.findall(r"[A-Za-z_][A-Za-z0-9_]*", bare))
+        unknown = {i for i in idents if i not in outs and i.lower() not in TFN_ALLOW and i.lower() not in TFN_KEYWORDS}
+        if unknown:
+            raise _bad("derived expr", ent, d["as"] + f" - unknown columns/identifiers {sorted(unknown)}")
+    for _spec in (list(grain) + list(cfg.get("measures") or []) + list(cfg.get("derived") or [])):
+        _typ = str(_spec.get("type") or "")
+        if _typ and not _re.fullmatch(r"[A-Za-z0-9_(), ]+", _typ):
+            raise _bad("type", ent, f"{_typ!r} suspicious (identifiers, digits, (), commas, spaces only)")
+    rf = str(cfg.get("refresh", "full")).lower()
+    if rf != "full":
+        raise _bad("refresh", ent, f"'{rf}' not supported yet (P1: full only; incremental affected-groups mode lands with the optimization phase)")
+    print(f"gold {ent}: validated ({len(srcs)} source(s), {len(cfg.get('measures') or [])} measure(s), {len(cfg.get('derived') or [])} derived)")
+
 def load_configs():
-    """Read all YAML configs from the volume and MERGE into the control table (idempotent)."""
-    rows = []
+    """Read all YAML configs from the volume and MERGE into the control tables (idempotent).
+    Source configs (top-level source_name) -> pipeline_configs; gold entity configs
+    (top-level entity) -> gold_configs. Reloads never flip the active flag."""
+    rows, gold_rows = [], []
     for f in dbutils.fs.ls(CFG_VOL):
         if f.name.endswith(".yaml"):
             cfg = yaml.safe_load(open(_local(f.path)).read())
+            if "entity" in cfg:
+                validate_gold_entity(cfg)
+                gold_rows.append((cfg["entity"], json.dumps(cfg), json.dumps(cfg.get("sources") or []),
+                                  json.dumps(cfg.get("grain") or []), f.path, True, datetime.datetime.now()))
+                continue
             validate_transformations(cfg)
             rows.append((cfg["source_name"], json.dumps(cfg), json.dumps(cfg["business_keys"]),
                          json.dumps(cfg["pii_columns"]), json.dumps(cfg["quality_rules"]),
                          f.path, True, datetime.datetime.now()))
-    df = spark.createDataFrame(rows,
-        "source_name string, config string, business_keys string, pii_columns string, quality_rules string, file_path string, active boolean, last_loaded_ts timestamp")
-    df.createOrReplaceTempView("cfg_updates")
-    spark.sql(f"""MERGE INTO {CAT}.config.pipeline_configs t USING cfg_updates s
-        ON t.source_name = s.source_name
-        WHEN MATCHED THEN UPDATE SET t.config = s.config, t.business_keys = s.business_keys,
-          t.pii_columns = s.pii_columns, t.quality_rules = s.quality_rules,
-          t.file_path = s.file_path, t.last_loaded_ts = s.last_loaded_ts
-        WHEN NOT MATCHED THEN INSERT *""")
+    if rows:
+        df = spark.createDataFrame(rows,
+            "source_name string, config string, business_keys string, pii_columns string, quality_rules string, file_path string, active boolean, last_loaded_ts timestamp")
+        df.createOrReplaceTempView("cfg_updates")
+        spark.sql(f"""MERGE INTO {CAT}.config.pipeline_configs t USING cfg_updates s
+            ON t.source_name = s.source_name
+            WHEN MATCHED THEN UPDATE SET t.config = s.config, t.business_keys = s.business_keys,
+              t.pii_columns = s.pii_columns, t.quality_rules = s.quality_rules,
+              t.file_path = s.file_path, t.last_loaded_ts = s.last_loaded_ts
+            WHEN NOT MATCHED THEN INSERT *""")
+    if gold_rows:
+        gdf = spark.createDataFrame(gold_rows,
+            "entity string, config string, sources string, grain string, file_path string, active boolean, last_loaded_ts timestamp")
+        gdf.createOrReplaceTempView("gold_updates")
+        spark.sql(f"""MERGE INTO {CAT}.config.gold_configs t USING gold_updates s
+            ON t.entity = s.entity
+            WHEN MATCHED THEN UPDATE SET t.config = s.config, t.sources = s.sources,
+              t.grain = s.grain, t.file_path = s.file_path, t.last_loaded_ts = s.last_loaded_ts
+            WHEN NOT MATCHED THEN INSERT *""")
     # NOTE: active flag deliberately NOT updated on MATCHED — reloads never reactivate
     # sources deactivated in the control table. New YAMLs start active.
 

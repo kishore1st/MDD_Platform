@@ -1,0 +1,21 @@
+# Gold entity — MDD framework Stage 4b (config-driven aggregate over silver).
+# One YAML per gold entity; the top-level `entity` key routes it to config.gold_configs
+# via the Config Loader. Source tables are catalog-relative two-part names resolved
+# against the runtime catalog (greenfield deployments need no catalog in the YAML);
+# every column reference is fully qualified with the source alias.
+# Join conditions go under `join` (NOT `on` — a bare `on:` parses as boolean true in
+# YAML 1.1); quote any type containing a comma, e.g. 'DECIMAL(18,2)'.
+entity: employee_sales_daily
+description: Daily net sales + units per department (current-state employee attribution)
+sources:
+- {table: silver.sales, alias: s}
+- {table: silver.employee, alias: e, join: ['s.employee_key = e.employee_id']}
+grain:
+- {col: s.txn_date, as: txn_date, type: DATE}
+- {col: e.department_id, as: department_id, type: 'VARCHAR(10)'}
+measures:
+- {col: s.net_sales, agg: sum, as: total_net_sales, type: 'DECIMAL(18,2)'}
+- {col: s.order_qty, agg: sum, as: total_units, type: BIGINT}
+derived:
+- {as: net_per_unit, expr: total_net_sales / total_units, type: 'DECIMAL(18,4)'}
+refresh: full
