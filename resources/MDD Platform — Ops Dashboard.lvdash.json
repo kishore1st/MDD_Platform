@@ -6728,6 +6728,7 @@
        "lines": [
         "## Semantic Layer — build & inspect\n",
         "Every active gold entity auto-generates a Unity Catalog **metric view** `gold.<entity>_metrics` from its config — the semantic model consumed by AI agents (Genie), dashboards and BI.\n",
+        "**Ask it questions:** Genie space [MDD Gold Sales — Agentic Q&A](/genie/spaces/01f202a85c401751a55f48400af4110e) — trained on the metric view + raw mart with measure guidance and example `MEASURE()` SQL.\n",
         "**Query with `MEASURE()`** aggregations (e.g. `SELECT department_id, MEASURE(total_net_sales) FROM vulcan_mdd.gold.employee_sales_daily_metrics GROUP BY 1`). Inspect the generated YAML in Catalog → view → Details.\n",
         "Register new entities by dropping a YAML into `dbfs:/Volumes/Vulcan_MDD/config/config_files/gold/` — the Config Loader validates, the framework builds table + semantic model, and this page reflects it on the next run.\n"
        ]
