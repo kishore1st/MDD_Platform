@@ -372,6 +372,41 @@
           }
         ]
       }
+    },
+    {
+      "name": "gold_kpi_cards",
+      "displayName": "gold_kpi_cards",
+      "queryLines": [
+        "SELECT (SELECT count(*) FROM vulcan_mdd.config.gold_configs WHERE active) AS active_gold_entities, concat(round(100.0*sum(CASE WHEN status='success' THEN 1 ELSE 0 END)/greatest(count(*),1), 1), '%') AS gold_success_rate_7d, sum(rows_written) AS gold_rows_written_7d, max(start_ts) AS last_gold_run_ts, round((unix_timestamp(current_timestamp())-unix_timestamp(max(start_ts)))/3600.0, 1) AS hours_since_last_gold_run FROM vulcan_mdd.audit.run_log WHERE layer='gold' AND start_ts >= timestampadd(DAY, -7, current_timestamp())"
+      ]
+    },
+    {
+      "name": "gold_runs_over_time",
+      "displayName": "gold_runs_over_time",
+      "queryLines": [
+        "SELECT date_trunc('hour', start_ts) AS run_hour, status AS run_status, count(*) AS runs FROM vulcan_mdd.audit.run_log WHERE layer='gold' GROUP BY 1, 2 ORDER BY 1"
+      ]
+    },
+    {
+      "name": "gold_entity_health",
+      "displayName": "gold_entity_health",
+      "queryLines": [
+        "SELECT source_name AS entity, count(*) AS total_runs, sum(CASE WHEN status='success' THEN 1 ELSE 0 END) AS successful_runs, sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_runs, round(100.0*sum(CASE WHEN status='success' THEN 1 ELSE 0 END)/count(*), 1) AS success_rate_pct, max(start_ts) AS last_run_ts, round(avg(unix_timestamp(end_ts)-unix_timestamp(start_ts)), 1) AS avg_duration_seconds, sum(rows_written) AS total_rows_written, round((unix_timestamp(current_timestamp())-unix_timestamp(max(start_ts)))/3600.0, 1) AS hours_since_last_run FROM vulcan_mdd.audit.run_log WHERE layer='gold' GROUP BY source_name ORDER BY source_name"
+      ]
+    },
+    {
+      "name": "gold_entities",
+      "displayName": "gold_entities",
+      "queryLines": [
+        "SELECT entity, active, cfg.owner AS owner, cfg.history AS history, cfg.refresh AS refresh, file_path, last_loaded_ts FROM (SELECT entity, active, from_json(config, 'owner STRING, history STRING, refresh STRING') AS cfg, file_path, last_loaded_ts FROM vulcan_mdd.config.gold_configs) ORDER BY entity"
+      ]
+    },
+    {
+      "name": "gold_runs_detail",
+      "displayName": "gold_runs_detail",
+      "queryLines": [
+        "SELECT run_id, start_ts, source_name AS entity, status, rows_read, rows_written, error_message FROM vulcan_mdd.audit.run_log WHERE layer='gold' ORDER BY start_ts DESC LIMIT 50"
+      ]
     }
   ],
   "pages": [
@@ -6610,6 +6645,847 @@
                     "fieldName": "bytes_per_row",
                     "useForSearch": false,
                     "displayName": "Bytes / Row",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 28,
+            "width": 12,
+            "height": 10
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "pgGold",
+      "displayName": "Gold Layer",
+      "layout": [
+        {
+          "widget": {
+            "name": "mdGold",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Gold Layer\n",
+                "Config-driven aggregates: YAML in config_files/gold/ loads into config.gold_configs, and the framework full-refresh MERGEs each entity into gold.<entity> (optional per-run snapshot history in <entity>__history). Gold is derived and rebuildable - a config schema change rebuilds the target automatically.\n"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "cGoldEntities",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_kpi_cards",
+                  "fields": [
+                    {
+                      "name": "active_gold_entities",
+                      "expression": "`active_gold_entities`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "encodings": {
+                "target": {
+                  "displayName": "active_gold_entities",
+                  "fieldName": "active_gold_entities"
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Active Gold Entities"
+              },
+              "version": 2,
+              "widgetType": "counter"
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "cGoldSuccess",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_kpi_cards",
+                  "fields": [
+                    {
+                      "name": "gold_success_rate_7d",
+                      "expression": "`gold_success_rate_7d`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "encodings": {
+                "target": {
+                  "displayName": "gold_success_rate_7d",
+                  "fieldName": "gold_success_rate_7d"
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Gold Success Rate (7d)"
+              },
+              "version": 2,
+              "widgetType": "counter"
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "cGoldRows",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_kpi_cards",
+                  "fields": [
+                    {
+                      "name": "gold_rows_written_7d",
+                      "expression": "`gold_rows_written_7d`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "encodings": {
+                "target": {
+                  "displayName": "gold_rows_written_7d",
+                  "fieldName": "gold_rows_written_7d"
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Gold Rows Written (7d)"
+              },
+              "version": 2,
+              "widgetType": "counter"
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "cGoldFresh",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_kpi_cards",
+                  "fields": [
+                    {
+                      "name": "hours_since_last_gold_run",
+                      "expression": "`hours_since_last_gold_run`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "encodings": {
+                "target": {
+                  "displayName": "hours_since_last_gold_run",
+                  "fieldName": "hours_since_last_gold_run"
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Hours Since Last Gold Run"
+              },
+              "version": 2,
+              "widgetType": "counter"
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "barGoldRuns",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_runs_over_time",
+                  "fields": [
+                    {
+                      "name": "run_hour",
+                      "expression": "`run_hour`"
+                    },
+                    {
+                      "name": "runs",
+                      "expression": "SUM(`runs`)"
+                    },
+                    {
+                      "name": "run_status",
+                      "expression": "`run_status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "hour",
+                  "fieldName": "run_hour",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "axis": {
+                    "title": "runs"
+                  },
+                  "displayName": "runs",
+                  "fieldName": "runs",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "displayName": "run_status",
+                  "fieldName": "run_status",
+                  "legend": {
+                    "position": "right",
+                    "title": "run_status"
+                  },
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "color": "#2EB85B",
+                        "value": "success"
+                      },
+                      {
+                        "color": "#2E86DE",
+                        "value": "remediated"
+                      },
+                      {
+                        "color": "#E64545",
+                        "value": "failed"
+                      }
+                    ]
+                  }
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Gold runs over time (by status)"
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 8,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "barGoldRowsByEntity",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_entity_health",
+                  "fields": [
+                    {
+                      "name": "entity",
+                      "expression": "`entity`"
+                    },
+                    {
+                      "name": "total_rows_written",
+                      "expression": "SUM(`total_rows_written`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "entity",
+                  "fieldName": "entity",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "axis": {
+                    "title": "rows written"
+                  },
+                  "displayName": "rows written",
+                  "fieldName": "total_rows_written",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Rows written by gold entity"
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 4,
+            "width": 4,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "tblGoldHealth",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_entity_health",
+                  "fields": [
+                    {
+                      "name": "entity",
+                      "expression": "`entity`"
+                    },
+                    {
+                      "name": "total_runs",
+                      "expression": "`total_runs`"
+                    },
+                    {
+                      "name": "successful_runs",
+                      "expression": "`successful_runs`"
+                    },
+                    {
+                      "name": "failed_runs",
+                      "expression": "`failed_runs`"
+                    },
+                    {
+                      "name": "success_rate_pct",
+                      "expression": "`success_rate_pct`"
+                    },
+                    {
+                      "name": "last_run_ts",
+                      "expression": "`last_run_ts`"
+                    },
+                    {
+                      "name": "avg_duration_seconds",
+                      "expression": "`avg_duration_seconds`"
+                    },
+                    {
+                      "name": "total_rows_written",
+                      "expression": "`total_rows_written`"
+                    },
+                    {
+                      "name": "hours_since_last_run",
+                      "expression": "`hours_since_last_run`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Gold entity health"
+              },
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "entity",
+                    "useForSearch": true,
+                    "displayName": "Entity",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "total_runs",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Runs",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "successful_runs",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Successful",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "failed_runs",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Failed",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "success_rate_pct",
+                    "format": {
+                      "format": "0.0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Success Rate %",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "last_run_ts",
+                    "useForSearch": false,
+                    "displayName": "Last Run",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "avg_duration_seconds",
+                    "format": {
+                      "format": "0.0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Avg Duration (s)",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "total_rows_written",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Rows Written",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "hours_since_last_run",
+                    "format": {
+                      "format": "0.0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Hours Since Run",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 12,
+            "width": 12,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "tblGoldEntities",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_entities",
+                  "fields": [
+                    {
+                      "name": "entity",
+                      "expression": "`entity`"
+                    },
+                    {
+                      "name": "active",
+                      "expression": "`active`"
+                    },
+                    {
+                      "name": "owner",
+                      "expression": "`owner`"
+                    },
+                    {
+                      "name": "history",
+                      "expression": "`history`"
+                    },
+                    {
+                      "name": "refresh",
+                      "expression": "`refresh`"
+                    },
+                    {
+                      "name": "file_path",
+                      "expression": "`file_path`"
+                    },
+                    {
+                      "name": "last_loaded_ts",
+                      "expression": "`last_loaded_ts`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Gold config inventory"
+              },
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "entity",
+                    "useForSearch": true,
+                    "displayName": "Entity",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "active",
+                    "useForSearch": false,
+                    "displayName": "Active",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "owner",
+                    "useForSearch": false,
+                    "displayName": "Owner",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "history",
+                    "useForSearch": false,
+                    "displayName": "History",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "refresh",
+                    "useForSearch": false,
+                    "displayName": "Refresh",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "file_path",
+                    "useForSearch": true,
+                    "displayName": "Config File",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "last_loaded_ts",
+                    "useForSearch": false,
+                    "displayName": "Last Loaded",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 20,
+            "width": 12,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "tblGoldRuns",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_runs_detail",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "start_ts",
+                      "expression": "`start_ts`"
+                    },
+                    {
+                      "name": "entity",
+                      "expression": "`entity`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "rows_read",
+                      "expression": "`rows_read`"
+                    },
+                    {
+                      "name": "rows_written",
+                      "expression": "`rows_written`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showDescription": false,
+                "showTitle": true,
+                "title": "Recent gold runs (latest 50)"
+              },
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "run_id",
+                    "useForSearch": true,
+                    "displayName": "Run",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "start_ts",
+                    "useForSearch": false,
+                    "displayName": "Started",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "entity",
+                    "useForSearch": true,
+                    "displayName": "Entity",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "status",
+                    "useForSearch": false,
+                    "displayName": "Status",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "rows_read",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Rows Read",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "rows_written",
+                    "format": {
+                      "format": "#,##0",
+                      "type": "numeral.js"
+                    },
+                    "useForSearch": false,
+                    "displayName": "Rows Written",
+                    "actions": {
+                      "hover": {
+                        "tooltipTemplate": "{{ @ }}",
+                        "type": "tooltip"
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "useForSearch": true,
+                    "displayName": "Error",
                     "actions": {
                       "hover": {
                         "tooltipTemplate": "{{ @ }}",
