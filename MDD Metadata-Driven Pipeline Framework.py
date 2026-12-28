@@ -1030,6 +1030,14 @@ def process_gold(cfg, run_id):
     except Exception:
         if not spark.catalog.tableExists(tgt):
             raise
+    # read-only access for interactive consumers / AI agents running as account users
+    # (user-approved grant decision 2026-12-28; schema-level covers future tables + the
+    # generated <entity>_metrics semantic models; best-effort, never blocks the run)
+    try:
+        spark.sql(f"GRANT USE SCHEMA ON SCHEMA {CAT}.gold TO `account users`")
+        spark.sql(f"GRANT SELECT ON SCHEMA {CAT}.gold TO `account users`")
+    except Exception as _ge:
+        print(f"gold {ent}: grant skipped - {str(_ge)[:160]}")
     # typed target DDL + layout, hoisted so the optional snapshot-history table reuses it
     ddl = ",\n      ".join(
         [f"{str(gc.get('as') or str(gc['col']).split('.')[-1])} {str(gc.get('type') or 'STRING')}" for gc in grain_specs] +
