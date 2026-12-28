@@ -39,7 +39,7 @@
 # MAGIC
 # MAGIC Run stages 1→5 in order. Add a new source by dropping a YAML config + a source folder and running the Config Loader job (new sources start active); no code changes needed.
 # MAGIC 
-# MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML (top-level `entity` key: silver `sources` with joins, `grain`, structured `measures` with declared types, whitelisted `derived` expressions, `refresh: full`) into the config volume and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed.
+# MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML into `config_files/gold/` and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed. Option surface: silver `sources` with `join` conditions (optional SCD2 `as_of` point-in-time) and per-source `exclude` columns; pre-aggregation `transformations` (whitelisted expressions, typed, referenced as `alias.column`); `grain`; structured `measures` with declared types; whitelisted `derived` expressions; `pii_columns` (tags + read-time masks on gold outputs); `table_options` (`cluster_by` — defaults to the first two grain keys — plus Delta `properties`); `history: snapshot` (append-only per-run `<entity>__history`); `refresh: full`. Changed outputs rebuild the target automatically (gold is derived and rebuildable).
 
 # COMMAND ----------
 
@@ -892,6 +892,21 @@ for cfg in get_active_configs():
 # the entity (same catch-up pattern as the PII loader). Each entity is independently
 # contained: a failure writes a failed run_log row and the remaining entities still run.
 
+import re as _gre
+
+def _gold_expr_refs(expr, aliases):
+    """Backtick alias.col refs in a config expression so Spark parses them as the
+    renamed ('alias.col') columns rather than struct field access; string literals
+    are left untouched. Loader-side whitelisting keeps this evaluation safe."""
+    _out = []
+    for _i, _seg in enumerate(str(expr).split("'")):
+        if _i % 2 == 1:
+            _out.append(_seg)
+        else:
+            _out.append(_gre.sub(r"[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*",
+                lambda _m: (f"`{_m.group(0)}`" if _m.group(0).split(".")[0] in aliases else _m.group(0)), _seg))
+    return "'".join(_out)
+
 GOLD_AGG = {"sum", "count", "avg", "min", "max"}
 _GOLD_AGG_TYPE = {"sum": "DOUBLE", "count": "BIGINT", "avg": "DOUBLE", "min": "DOUBLE", "max": "DOUBLE"}
 
@@ -918,7 +933,10 @@ def _gold_src_df(src):
     parts = str(src["table"]).split(".")
     al = str(src.get("alias") or parts[1])
     df = spark.table(f"{CAT}.{parts[0]}.{parts[1]}")
-    return al, df.toDF(*[f"{al}.{c}" for c in df.columns])
+    df = df.toDF(*[f"{al}.{c}" for c in df.columns])
+    drops = [f"{al}.{str(ex).split('.')[-1]}" for ex in (src.get("exclude") or [])
+             if "." not in str(ex) or str(ex).split(".")[0] == al]
+    return al, (df.drop(*drops) if drops else df)
 
 def process_gold(cfg, run_id):
     """Build one gold entity: typed source join -> grain aggregation -> typed projection
@@ -947,9 +965,20 @@ def process_gold(cfg, run_id):
             return
     # base source + left joins (plain key equalities, optionally wrapped in an SCD2
     # point-in-time/as-of range when as_of {ts, from, to} is configured)
-    _, df = _gold_src_df(srcs[0])
+    _srcdfs, _aliases = {}, set()
+    for s in srcs:
+        _al, _sdf = _gold_src_df(s)
+        _srcdfs[_al] = _sdf
+        _aliases.add(_al)
+    # pre-aggregation transformations: typed cast-first expressions on ONE source alias,
+    # addressed downstream as alias.<as> (grain/measures may reference them)
+    for t in cfg.get("transformations") or []:
+        _srcdfs[str(t["source"])] = _srcdfs[str(t["source"])].withColumn(
+            f"{t['source']}.{t['as']}",
+            F.expr(f"cast(({_gold_expr_refs(t['expr'], _aliases)}) as {t['type']})"))
+    df = _srcdfs[str(srcs[0].get("alias") or str(srcs[0]["table"]).split(".")[1])]
     for s in srcs[1:]:
-        _, rdf = _gold_src_df(s)
+        rdf = _srcdfs[str(s.get("alias") or str(s["table"]).split(".")[1])]
         cond = None
         ao = s.get("as_of")
         if ao:
@@ -976,20 +1005,42 @@ def process_gold(cfg, run_id):
     updates = agg.select(*proj)
     n_read = updates.count()
     tgt = f"{CAT}.gold.{ent}"
+    # schema-change guard: gold is derived and rebuildable — when the configured outputs
+    # (names AND order) no longer match the existing target, rebuild it from scratch
+    # rather than MERGE-failing on the old shape. The optional snapshot-history table
+    # follows the same rule (its snapshot rows are per-run copies, never unique data).
+    _want = ([str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs] +
+             [str(m['as']) for m in meas] + [str(d['as']) for d in ders])
+    if spark.catalog.tableExists(tgt):
+        _have = spark.sql(f"SELECT * FROM {tgt} LIMIT 0").columns
+        if _have != _want:
+            spark.sql(f"DROP TABLE {tgt}")
+            print(f"gold {ent}: output schema changed - target rebuilt (gold is derived/rebuildable)")
+    if str(cfg.get("history") or "none").lower() == "snapshot" and spark.catalog.tableExists(f"{tgt}__history"):
+        _hhave = spark.sql(f"SELECT * FROM {tgt}__history LIMIT 0").columns
+        if _hhave != _want + ["_snapshot_ts", "_run_id"]:
+            spark.sql(f"DROP TABLE {tgt}__history")
+            print(f"gold {ent}: history schema changed - history table rebuilt")
     # greenfield-safe bootstrap: schema + typed table (runs as the bundle SP in production)
     try:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CAT}.gold COMMENT 'Gold layer - config-driven aggregate marts over silver (framework Stage 4b)'")
     except Exception:
         if not spark.catalog.tableExists(tgt):
             raise
+    # typed target DDL + layout, hoisted so the optional snapshot-history table reuses it
+    ddl = ",\n      ".join(
+        [f"{str(gc.get('as') or str(gc['col']).split('.')[-1])} {str(gc.get('type') or 'STRING')}" for gc in grain_specs] +
+        [f"{str(m['as'])} {str(m.get('type') or _GOLD_AGG_TYPE[str(m['agg']).lower()])}" for m in meas] +
+        [f"{str(d['as'])} {str(d.get('type') or 'DOUBLE')}" for d in ders])
+    _topts = cfg.get("table_options") or {}
+    _cb = _topts.get("cluster_by") or grain_keys[:2]
+    cluster = (f"\n      CLUSTER BY ({', '.join(_gq(k) for k in _cb)})"
+               if _cb else "")
+    _props = _topts.get("properties") or {}
+    tblprops = ("\n      TBLPROPERTIES (" +
+                ", ".join(f"'{k}' = '{v}'" for k, v in _props.items()) + ")") if _props else ""
     if not spark.catalog.tableExists(tgt):
-        ddl = ",\n      ".join(
-            [f"{str(gc.get('as') or str(gc['col']).split('.')[-1])} {str(gc.get('type') or 'STRING')}" for gc in grain_specs] +
-            [f"{str(m['as'])} {str(m.get('type') or _GOLD_AGG_TYPE[str(m['agg']).lower()])}" for m in meas] +
-            [f"{str(d['as'])} {str(d.get('type') or 'DOUBLE')}" for d in ders])
-        cluster = (f"\n      CLUSTER BY ({', '.join(_gq(k) for k in grain_keys[:2])})"
-                   if grain_keys else "")
-        spark.sql(f"CREATE TABLE IF NOT EXISTS {tgt} (\n      {ddl}\n){cluster}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {tgt} (\n      {ddl}\n){cluster}{tblprops}")
     updates.createOrReplaceTempView(f"gold_updates_{ent}")
     # NULL-safe (<=>) grain keys: NULL-key rows (e.g. a missed dimension join) MERGE
     # instead of re-INSERTing as duplicates on every run.
@@ -999,6 +1050,15 @@ def process_gold(cfg, run_id):
         WHEN NOT MATCHED THEN INSERT *
         WHEN NOT MATCHED BY SOURCE THEN DELETE""").collect()[0]
     n_written = int(m_row["num_affected_rows"])
+    # optional snapshot history (history: snapshot): append-only per-run copy of the
+    # entity state in <entity>__history for point-in-time analysis of the mart itself
+    if str(cfg.get("history") or "none").lower() == "snapshot":
+        htgt = f"{tgt}__history"
+        if not spark.catalog.tableExists(htgt):
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {htgt} (\n      {ddl},\n      _snapshot_ts TIMESTAMP, _run_id STRING\n){cluster}{tblprops}")
+        updates.select("*", F.lit(datetime.datetime.now()).cast("timestamp").alias("_snapshot_ts"),
+                       F.lit(run_id).alias("_run_id")).write.mode("append").saveAsTable(htgt)
+        print(f"gold {ent}: history snapshot appended to {ent}__history")
     spark.sql(f"""INSERT INTO {CAT}.audit.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)

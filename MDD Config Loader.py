@@ -10,7 +10,7 @@
 # MAGIC 1. **Load/refresh YAML configs** into `mdd_platform.config.pipeline_configs` (idempotent MERGE; reloads never flip the `active` flag).
 # MAGIC 2. **PII governance** — create mask functions, apply tags+masks on silver targets (incl. SCD2 history) **and quarantine tables**, tags on bronze raw columns. Deferred PII (targets not yet created) is caught up on the next loader run.
 # MAGIC 3. **Validate transformation definitions** in YAML before they reach the pipeline.
-# MAGIC 4. **Gold entity configs** — YAMLs with a top-level `entity` key load into `mdd_platform.config.gold_configs` (validated: two-part catalog-relative source tables, join keys, grain, whitelisted aggregate functions and derived expressions).
+# MAGIC 4. **Gold entity configs** — YAMLs with a top-level `entity` key (conventional home: `config_files/gold/`, root also scanned) load into `mdd_platform.config.gold_configs` and apply PII tags/masks to gold outputs (validated: catalog-relative source tables, join keys, optional per-source `exclude`, pre-aggregation `transformations`, grain, whitelisted aggregates and derived expressions, `pii_columns`, `table_options` cluster_by + Delta properties, `history` mode).
 
 # COMMAND ----------
 
@@ -181,28 +181,85 @@ def validate_gold_entity(cfg):
         _typ = str(_spec.get("type") or "")
         if _typ and not _re.fullmatch(r"[A-Za-z0-9_(), ]+", _typ):
             raise _bad("type", ent, f"{_typ!r} suspicious (identifiers, digits, (), commas, spaces only)")
+    # --- optional sections: transformations / exclude / table_options / pii / history ---
+    # transformations: typed pre-aggregation expressions on ONE source alias, referenced
+    # downstream as alias.<as> (same function whitelist as silver transformations)
+    _touts = set()
+    for t in cfg.get("transformations") or []:
+        _tsrc = str(t.get("source") or "")
+        if _tsrc not in aliases:
+            raise _bad("transformation", ent, f"source {_tsrc!r} must be a declared alias")
+        _tas = str(t.get("as") or "")
+        if not _NAME_RE.fullmatch(_tas) or f"{_tsrc}.{_tas}" in _touts:
+            raise _bad("transformation output", ent, f"{_tsrc}.{_tas!r} (must be a unique identifier)")
+        _touts.add(f"{_tsrc}.{_tas}")
+        _texpr = str(t.get("expr") or "")
+        if ";" in _texpr or "--" in _texpr or "`" in _texpr or _re.search(r"\bselect\b", _texpr, _re.I):
+            raise _bad("transformation expr", ent, f"{_tsrc}.{_tas} - forbidden tokens")
+        _tfns = {m.lower() for m in _re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", _texpr)}
+        _tbad = _tfns - TFN_ALLOW
+        if _tbad:
+            raise _bad("transformation expr", ent, f"{_tsrc}.{_tas} - functions not allowed {sorted(_tbad)}")
+        _ttyp = str(t.get("type") or "")
+        if not _ttyp or not _re.fullmatch(r"[A-Za-z0-9_(), ]+", _ttyp):
+            raise _bad("transformation type", ent, f"{_tas!r} required (identifiers, digits, (), commas, spaces only)")
+    # exclude: columns dropped from a source BEFORE the join (base-column existence is
+    # runtime knowledge; transformation outputs cannot be excluded)
+    for s in srcs:
+        _sal = str(s.get("alias"))
+        for _ex in s.get("exclude") or []:
+            _exs = str(_ex)
+            if "." in _exs and _exs.split(".")[0] not in aliases:
+                raise _bad("exclude", ent, f"{_exs!r} must reference a declared alias")
+            if not _NAME_RE.fullmatch(_exs.split(".")[-1]):
+                raise _bad("exclude", ent, f"{_exs!r} is not a column name")
+            if f"{_sal}.{_exs.split('.')[-1]}" in _touts:
+                raise _bad("exclude", ent, f"cannot exclude transformation output {_exs!r}")
+    # table_options: cluster_by on output names; string:string Delta properties
+    _topts = cfg.get("table_options") or {}
+    if not isinstance(_topts, dict):
+        raise _bad("table_options", ent, "must be a mapping")
+    for _cb in _topts.get("cluster_by") or []:
+        if str(_cb) not in outs:
+            raise _bad("cluster_by", ent, f"{_cb!r} must be a grain/measure/derived output name")
+    for _pk, _pv in (_topts.get("properties") or {}).items():
+        if not _re.fullmatch(r"[A-Za-z0-9_.]+", str(_pk)) or not str(_pv) or any(_ch in str(_pv) for _ch in "'\""):
+            raise _bad("table property", ent, f"{_pk!r}={_pv!r} (identifier key, simple string value)")
+    # pii_columns: output name -> mask-catalog category (tags + read-time mask)
+    for _pc, _pt in (cfg.get("pii_columns") or {}).items():
+        if str(_pc) not in outs:
+            raise _bad("pii_columns", ent, f"{_pc!r} must be a grain/measure/derived output name")
+        if str(_pt) not in MASK_FN:
+            raise _bad("pii_columns", ent, f"{_pc}: category {_pt!r} not in {sorted(MASK_FN)}")
+    # history: none (default) | snapshot — append-only per-run <entity>__history table
+    _hist = str(cfg.get("history") or "none").lower()
+    if _hist not in ("none", "snapshot"):
+        raise _bad("history", ent, f"{_hist!r} not supported (none | snapshot)")
     rf = str(cfg.get("refresh", "full")).lower()
     if rf != "full":
         raise _bad("refresh", ent, f"'{rf}' not supported yet (P1: full only; incremental affected-groups mode lands with the optimization phase)")
-    print(f"gold {ent}: validated ({len(srcs)} source(s), {len(cfg.get('measures') or [])} measure(s), {len(cfg.get('derived') or [])} derived)")
+    print(f"gold {ent}: validated ({len(srcs)} source(s), {len(cfg.get('measures') or [])} measure(s), "
+          f"{len(cfg.get('derived') or [])} derived, {len(cfg.get('transformations') or [])} transformation(s), history={_hist})")
 
 def load_configs():
     """Read all YAML configs from the volume and MERGE into the control tables (idempotent).
     Source configs (top-level source_name) -> pipeline_configs; gold entity configs
     (top-level entity) -> gold_configs. Reloads never flip the active flag."""
     rows, gold_rows = [], []
-    for f in dbutils.fs.ls(CFG_VOL):
-        if f.name.endswith(".yaml"):
-            cfg = yaml.safe_load(open(_local(f.path)).read())
-            if "entity" in cfg:
-                validate_gold_entity(cfg)
-                gold_rows.append((cfg["entity"], json.dumps(cfg), json.dumps(cfg.get("sources") or []),
-                                  json.dumps(cfg.get("grain") or []), f.path, True, datetime.datetime.now()))
-                continue
-            validate_transformations(cfg)
-            rows.append((cfg["source_name"], json.dumps(cfg), json.dumps(cfg["business_keys"]),
-                         json.dumps(cfg["pii_columns"]), json.dumps(cfg["quality_rules"]),
-                         f.path, True, datetime.datetime.now()))
+    # scan root *.yaml plus the gold/ subfolder (conventional home for gold entity YAMLs)
+    _files = [f for f in dbutils.fs.ls(CFG_VOL) if f.name.endswith(".yaml")]
+    _files += [g for d in [f for f in dbutils.fs.ls(CFG_VOL) if f.isDir() and f.name.rstrip("/") == "gold"]
+               for g in dbutils.fs.ls(d.path) if g.name.endswith(".yaml")]
+    for f in _files:
+        cfg = yaml.safe_load(open(_local(f.path)).read())
+        if "entity" in cfg:
+            validate_gold_entity(cfg)
+            gold_rows.append((cfg["entity"], json.dumps(cfg), json.dumps(cfg.get("sources") or []),
+                              json.dumps(cfg.get("grain") or []), f.path, True, datetime.datetime.now()))
+            continue
+        validate_transformations(cfg)
+        rows.append((cfg["source_name"], json.dumps(cfg), json.dumps(cfg["business_keys"]),
+                     json.dumps(cfg["pii_columns"]), json.dumps(cfg["quality_rules"]), f.path, True, datetime.datetime.now()))
     if rows:
         df = spark.createDataFrame(rows,
             "source_name string, config string, business_keys string, pii_columns string, quality_rules string, file_path string, active boolean, last_loaded_ts timestamp")
@@ -326,4 +383,31 @@ if deferred:
           f"(normal for a new source or a transformation-derived column before its first pipeline run; "
           f"re-run the config loader after that run to catch up):")
     for d in deferred:
+        print("  -", d)
+
+# --- Gold PII: tags (+ read-time masks where the column type allows) on gold outputs ---
+_gdeferred = []
+for gcfg in [json.loads(r["config"]) for r in spark.sql(
+        f"SELECT config FROM {CAT}.config.gold_configs WHERE active ORDER BY entity").collect()]:
+    _gent, _gtgt = gcfg["entity"], f"{CAT}.gold.{gcfg['entity']}"
+    for col, ptype in (gcfg.get("pii_columns") or {}).items():
+        if _has_column(_gtgt, col):
+            _gtags = [f"'pii_type'='{ptype}'", "'sensitivity'='high'"]
+            if ptype in GOVERNED_PII_ALLOWED:
+                _gtags.append(f"'pii'='{ptype}'")
+            try:
+                spark.sql(f"""ALTER TABLE {_gtgt} ALTER COLUMN `{col}` SET TAGS ({', '.join(_gtags)})""")
+            except Exception as _ge:
+                print(f"gold {_gent}: tag {col} failed - {str(_ge)[:150]}")
+            try:
+                spark.sql(f"""ALTER TABLE {_gtgt} ALTER COLUMN `{col}` SET MASK {CAT}.config.{MASK_FN[ptype]}""")
+            except Exception as _ge:
+                print(f"gold {_gent}: mask on {col} skipped (column type or permission) - {str(_ge)[:120]}; column tags still govern access")
+        else:
+            _gdeferred.append(f"gold {_gent}: {_gtgt}.{col}")
+print("gold PII: tags + masks applied to gold outputs")
+if _gdeferred:
+    print(f"gold PII DEFERRED for {len(_gdeferred)} column(s) - gold table not built yet "
+          f"(caught up on the next loader run after the first pipeline build):")
+    for d in _gdeferred:
         print("  -", d)
