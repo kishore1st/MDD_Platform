@@ -1159,9 +1159,23 @@ def process_gold(cfg, run_id):
         _sm_ddl = (f"ALTER VIEW {_sm_name} AS $$\n{_sm_yaml}$$" if _sm_exists else
                    f"CREATE VIEW {_sm_name}\nWITH METRICS\nLANGUAGE YAML\nAS $$\n{_sm_yaml}$$")
         spark.sql(_sm_ddl)
-        print(f"gold {ent}: semantic model {'updated' if _sm_exists else 'created'} -> {_sm_name}")
+        _sm_status, _sm_err = ("updated" if _sm_exists else "created"), ""
+        print(f"gold {ent}: semantic model {_sm_status} -> {_sm_name}")
     except Exception as _se:
+        _sm_status, _sm_err = "skipped", str(_se)[:400]
         print(f"gold {ent}: semantic model skipped - {str(_se)[:160]}")
+    # semantic-model health registry: written SP-side every gold run so ops and users
+    # can confirm the semantic layer without any gold privileges (audit is user-readable)
+    try:
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {CAT}.audit.sm_registry "
+                  "(entity STRING, sm_name STRING, status STRING, error STRING, updated_ts TIMESTAMP) USING DELTA")
+        spark.sql(f"DELETE FROM {CAT}.audit.sm_registry WHERE entity = '{ent}'")
+        _safe_err = _sm_err.replace("'", "''")
+        spark.sql(f"INSERT INTO {CAT}.audit.sm_registry VALUES "
+                  f"('{ent}', '{CAT}.gold.{ent}_metrics', '{_sm_status}', '{_safe_err}', current_timestamp())")
+        print(f"gold {ent}: sm_registry <- {_sm_status}")
+    except Exception as _rge:
+        print(f"gold {ent}: sm_registry write failed - {str(_rge)[:160]}")
     spark.sql(f"""INSERT INTO {CAT}.audit.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
