@@ -454,6 +454,20 @@
    "queryLines": [
     "SELECT column_name, tag_name, tag_value FROM vulcan_mdd.information_schema.column_tags WHERE catalog_name='vulcan_mdd' AND schema_name='gold' AND table_name='employee_sales_daily' ORDER BY column_name, tag_name\n"
    ]
+  },
+  {
+   "name": "gold_watermark_age",
+   "displayName": "gold_watermark_age",
+   "queryLines": [
+    "SELECT round(max((unix_timestamp(now()) - unix_timestamp(updated_ts)) / 3600.0), 1) AS max_watermark_age_hours, count(*) AS watermarked_entities FROM vulcan_mdd.audit.gold_watermarks\n"
+   ]
+  },
+  {
+   "name": "gold_watermarks",
+   "displayName": "gold_watermarks",
+   "queryLines": [
+    "SELECT entity, watermark_ts, updated_ts, round((unix_timestamp(now()) - unix_timestamp(watermark_ts)) / 3600.0, 1) AS source_data_age_hours, round((unix_timestamp(now()) - unix_timestamp(updated_ts)) / 3600.0, 1) AS watermark_age_hours FROM vulcan_mdd.audit.gold_watermarks ORDER BY entity\n"
+   ]
   }
  ],
  "pages": [
@@ -466,9 +480,9 @@
       "name": "mdTitle",
       "multilineTextboxSpec": {
        "lines": [
-        "# MDD Platform — Ops Dashboard\n",
-        "Metadata-driven CSV pipeline (bronze → data quality → silver, with quarantine & schema-drift rescue), orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Every widget queries governed views in `vulcan_mdd.ops` only.\n",
-        "**Color key:** 🟢 ok · 🟡 warning · 🔴 critical\n"
+        "# MDD Platform \u2014 Ops Dashboard\n",
+        "Metadata-driven CSV pipeline (bronze \u2192 data quality \u2192 silver, with quarantine & schema-drift rescue), orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Every widget queries governed views in `vulcan_mdd.ops` only.\n",
+        "**Color key:** \ud83d\udfe2 ok \u00b7 \ud83d\udfe1 warning \u00b7 \ud83d\udd34 critical\n"
        ]
       }
      },
@@ -1266,7 +1280,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Pipeline Runs & Reliability\n",
-        "Auto Loader checkpoints (bronze) and silver watermarks make every hourly run incremental and idempotent — a no-op run touches nothing.\n"
+        "Auto Loader checkpoints (bronze) and silver watermarks make every hourly run incremental and idempotent \u2014 a no-op run touches nothing.\n"
        ]
       }
      },
@@ -1810,7 +1824,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Run detail (recent first) — filterable via Global Filters page"
+        "title": "Run detail (recent first) \u2014 filterable via Global Filters page"
        }
       }
      },
@@ -2409,7 +2423,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Data Quality & Quarantine\n",
-        "YAML rules evaluated per microbatch: failing rows land in `vulcan_mdd.quarantine.<source>` with `_failed_rules`. **Aging SLA: 24h** — `within_sla` 🟢 / `SLA_breached` 🔴.\n"
+        "YAML rules evaluated per microbatch: failing rows land in `vulcan_mdd.quarantine.<source>` with `_failed_rules`. **Aging SLA: 24h** \u2014 `within_sla` \ud83d\udfe2 / `SLA_breached` \ud83d\udd34.\n"
        ]
       }
      },
@@ -2485,7 +2499,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Failed rows by rule (per source) — failing rules first"
+        "title": "Failed rows by rule (per source) \u2014 failing rules first"
        }
       }
      },
@@ -2750,7 +2764,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Rule evaluation status by source (passing 🟢 / failing 🔴)"
+        "title": "Rule evaluation status by source (passing \ud83d\udfe2 / failing \ud83d\udd34)"
        }
       }
      },
@@ -3015,7 +3029,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Quarantine aging by source — within_sla 🟢 / SLA_breached 🔴"
+        "title": "Quarantine aging by source \u2014 within_sla \ud83d\udfe2 / SLA_breached \ud83d\udd34"
        }
       }
      },
@@ -3248,7 +3262,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Quarantined records — filterable by source via Global Filters page"
+        "title": "Quarantined records \u2014 filterable by source via Global Filters page"
        }
       }
      },
@@ -3272,7 +3286,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Schema Drift & Rescue\n",
-        "Auto Loader `PERMISSIVE` mode rescues data that doesn't match the declared YAML schema (e.g. the `extra_column` drift from batch_002 header drift) into `_rescued_data` — nothing is lost.\n"
+        "Auto Loader `PERMISSIVE` mode rescues data that doesn't match the declared YAML schema (e.g. the `extra_column` drift from batch_002 header drift) into `_rescued_data` \u2014 nothing is lost.\n"
        ]
       }
      },
@@ -3737,7 +3751,7 @@
         "showDescription": false,
         "title": {
          "fields": [],
-         "value": "Header Mismatches — most recent rejections first"
+         "value": "Header Mismatches \u2014 most recent rejections first"
         }
        },
        "rowsPerPage": 10,
@@ -3869,7 +3883,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## PII Governance & Access\n",
-        "PII columns declared in YAML → Unity Catalog governed tags + mask functions applied at silver. Access events come from the UC audit trail.\n"
+        "PII columns declared in YAML \u2192 Unity Catalog governed tags + mask functions applied at silver. Access events come from the UC audit trail.\n"
        ]
       }
      },
@@ -3988,7 +4002,7 @@
       "name": "mdNotif",
       "multilineTextboxSpec": {
        "lines": [
-        "### ⚠ Governance gap to remediate\n",
+        "### \u26a0 Governance gap to remediate\n",
         "The orchestration job has **no notification targets configured** (`not_configured`). Add email / webhook notifications to *MDD Pipeline Orchestration Job* so failures alert on-call instead of surfacing only on this dashboard.\n"
        ]
       }
@@ -4286,7 +4300,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "PII coverage by column (20 fully governed 🟢)"
+        "title": "PII coverage by column (20 fully governed \ud83d\udfe2)"
        }
       }
      },
@@ -4551,7 +4565,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Recent PII-relevant access (who touched Vulcan_MDD — silver flagged)"
+        "title": "Recent PII-relevant access (who touched Vulcan_MDD \u2014 silver flagged)"
        }
       }
      },
@@ -4575,7 +4589,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Performance, SLA & Cost\n",
-        "Freshness: 🟢 fresh / 🟡 stale / 🔴 critical. Perf flags: ok 🟢 / slow 🟡 / compute_wait 🟠 / error 🔴. Cost from billing telemetry (~1 day lag).\n"
+        "Freshness: \ud83d\udfe2 fresh / \ud83d\udfe1 stale / \ud83d\udd34 critical. Perf flags: ok \ud83d\udfe2 / slow \ud83d\udfe1 / compute_wait \ud83d\udfe0 / error \ud83d\udd34. Cost from billing telemetry (~1 day lag).\n"
        ]
       }
      },
@@ -4968,7 +4982,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Spark query performance (ok 🟢 / slow 🟡 / compute_wait 🟠 / error 🔴)"
+        "title": "Spark query performance (ok \ud83d\udfe2 / slow \ud83d\udfe1 / compute_wait \ud83d\udfe0 / error \ud83d\udd34)"
        }
       }
      },
@@ -5463,7 +5477,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Freshness SLA — fresh 🟢 / stale 🟡 / critical 🔴"
+        "title": "Freshness SLA \u2014 fresh \ud83d\udfe2 / stale \ud83d\udfe1 / critical \ud83d\udd34"
        }
       }
      },
@@ -5524,7 +5538,7 @@
        "frame": {
         "showDescription": true,
         "showTitle": true,
-        "title": "Job DBU consumption by day (billing telemetry lags ~1 day — empty until data lands)"
+        "title": "Job DBU consumption by day (billing telemetry lags ~1 day \u2014 empty until data lands)"
        }
       }
      },
@@ -5757,8 +5771,8 @@
       "multilineTextboxSpec": {
        "lines": [
         "## File Lifecycle Costing\n",
-        "End-to-end cost of each source file across **landing → bronze → DQ → silver**. Wall-clock stage spans are upper bounds; run-scoped compute time comes from run-log durations. Cost = job DBUs from `billing.usage` once telemetry lands (~1 day lag), else **estimated** (1 DBU per active compute-hour × $0.35 serverless list price) — `cost_source` marks the basis.\n",
-        "**Color key:** bronze 🟤 · dq 🟠 · silver 🔵 — totals are tiny by design: only 20 small demo files have run so far.\n"
+        "End-to-end cost of each source file across **landing \u2192 bronze \u2192 DQ \u2192 silver**. Wall-clock stage spans are upper bounds; run-scoped compute time comes from run-log durations. Cost = job DBUs from `billing.usage` once telemetry lands (~1 day lag), else **estimated** (1 DBU per active compute-hour \u00d7 $0.35 serverless list price) \u2014 `cost_source` marks the basis.\n",
+        "**Color key:** bronze \ud83d\udfe4 \u00b7 dq \ud83d\udfe0 \u00b7 silver \ud83d\udd35 \u2014 totals are tiny by design: only 20 small demo files have run so far.\n"
        ]
       }
      },
@@ -6161,14 +6175,14 @@
       "name": "mdCostNote",
       "multilineTextboxSpec": {
        "lines": [
-        "### Cost basis — `estimated` (all rows today)\n",
+        "### Cost basis \u2014 `estimated` (all rows today)\n",
         "Billing telemetry lags ~1 day. Once it lands, the views flip `cost_source` to `billing_usage` (DBUs of job **433265226360788**, pro-rated by raw rows per file).\n",
         "**Duration model** (see view comments):\n",
-        "* `arrival_to_bronze_seconds`, `dq_seconds`, `silver_merge_seconds` — **wall-clock spans** (upper bounds)\n",
-        "* `bronze_run_seconds`, `silver_run_seconds` — **run-scoped compute time**\n",
-        "* `active_compute_seconds` — sum of run-scoped compute across stages\n",
-        "**Storage:** exact once `system.storage.table_metrics_history` daily snapshots include the tables; interim estimate = row_count × raw bytes/row (1.37× observed ratio).\n",
-        "⚠ These views re-scan the landing volume via `read_files`, so the first load of each widget can take **1–2 min**. Views regenerate over `config.pipeline_configs` — re-run the *MDD Ops Costing Views* notebook after adding sources."
+        "* `arrival_to_bronze_seconds`, `dq_seconds`, `silver_merge_seconds` \u2014 **wall-clock spans** (upper bounds)\n",
+        "* `bronze_run_seconds`, `silver_run_seconds` \u2014 **run-scoped compute time**\n",
+        "* `active_compute_seconds` \u2014 sum of run-scoped compute across stages\n",
+        "**Storage:** exact once `system.storage.table_metrics_history` daily snapshots include the tables; interim estimate = row_count \u00d7 raw bytes/row (1.37\u00d7 observed ratio).\n",
+        "\u26a0 These views re-scan the landing volume via `read_files`, so the first load of each widget can take **1\u20132 min**. Views regenerate over `config.pipeline_configs` \u2014 re-run the *MDD Ops Costing Views* notebook after adding sources."
        ]
       }
      },
@@ -6273,7 +6287,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Per-file lifecycle cost — most expensive first"
+        "title": "Per-file lifecycle cost \u2014 most expensive first"
        },
        "version": 2,
        "widgetType": "table",
@@ -6323,7 +6337,7 @@
            "type": "numeral.js"
           },
           "useForSearch": false,
-          "displayName": "Arrival→Bronze (s)",
+          "displayName": "Arrival\u2192Bronze (s)",
           "actions": {
            "hover": {
             "tooltipTemplate": "{{ @ }}",
@@ -6726,11 +6740,11 @@
       "name": "mdSemantic",
       "multilineTextboxSpec": {
        "lines": [
-        "## Semantic Layer — build & inspect\n",
-        "Every active gold entity auto-generates a Unity Catalog **metric view** `gold.<entity>_metrics` from its config — the semantic model consumed by AI agents (Genie), dashboards and BI.\n",
-        "**Ask it questions:** Genie space [MDD Gold Sales — Agentic Q&A](/genie/spaces/01f202a85c401751a55f48400af4110e) — trained on the metric view + raw mart with measure guidance and example `MEASURE()` SQL.\n",
-        "**Query with `MEASURE()`** aggregations (e.g. `SELECT department_id, MEASURE(total_net_sales) FROM vulcan_mdd.gold.employee_sales_daily_metrics GROUP BY 1`). Inspect the generated YAML in Catalog → view → Details.\n",
-        "Register new entities by dropping a YAML into `dbfs:/Volumes/Vulcan_MDD/config/config_files/gold/` — the Config Loader validates, the framework builds table + semantic model, and this page reflects it on the next run.\n"
+        "## Semantic Layer \u2014 build & inspect\n",
+        "Every active gold entity auto-generates a Unity Catalog **metric view** `gold.<entity>_metrics` from its config \u2014 the semantic model consumed by AI agents (Genie), dashboards and BI.\n",
+        "**Ask it questions:** Genie space [MDD Gold Sales \u2014 Agentic Q&A](/genie/spaces/01f202a85c401751a55f48400af4110e) \u2014 trained on the metric view + raw mart with measure guidance and example `MEASURE()` SQL.\n",
+        "**Query with `MEASURE()`** aggregations (e.g. `SELECT department_id, MEASURE(total_net_sales) FROM vulcan_mdd.gold.employee_sales_daily_metrics GROUP BY 1`). Inspect the generated YAML in Catalog \u2192 view \u2192 Details.\n",
+        "Register new entities by dropping a YAML into `dbfs:/Volumes/Vulcan_MDD/config/config_files/gold/` \u2014 the Config Loader validates, the framework builds table + semantic model, and this page reflects it on the next run.\n"
        ]
       }
      },
@@ -7026,7 +7040,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Field documentation — employee_sales_daily"
+        "title": "Field documentation \u2014 employee_sales_daily"
        },
        "version": 2,
        "widgetType": "table",
@@ -7288,7 +7302,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Gold Layer\n",
-        "Config-driven aggregates: YAML in config_files/gold/ loads into config.gold_configs, and the framework full-refresh MERGEs each entity into gold.<entity> (optional per-run snapshot history in <entity>__history). Gold is derived and rebuildable - a config schema change rebuilds the target automatically.\n"
+        "Config-driven aggregates: YAML in config_files/gold/ loads into config.gold_configs, and the framework MERGEs each entity into gold.<entity> - refresh: full recomputes every grain row; refresh: incremental (hourly cron) recomputes only grain keys whose silver rows changed past the entity watermark in audit.gold_watermarks. Gold is derived and rebuildable - a config schema change rebuilds the target automatically.\n"
        ]
       }
      },
@@ -8157,7 +8171,7 @@
        "frame": {
         "showDescription": false,
         "showTitle": true,
-        "title": "Gold mart preview — employee_sales_daily (avg_salary withheld: PII-masked)"
+        "title": "Gold mart preview \u2014 employee_sales_daily (avg_salary withheld: PII-masked)"
        },
        "version": 2,
        "widgetType": "table",
@@ -8241,6 +8255,160 @@
       "y": 38,
       "width": 12,
       "height": 10
+     }
+    },
+    {
+     "widget": {
+      "name": "cGoldWmAge",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "gold_watermark_age",
+         "fields": [
+          {
+           "name": "max_watermark_age_hours",
+           "expression": "`max_watermark_age_hours`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "encodings": {
+        "target": {
+         "displayName": "max_watermark_age_hours",
+         "fieldName": "max_watermark_age_hours"
+        }
+       },
+       "frame": {
+        "showDescription": false,
+        "showTitle": true,
+        "title": "Incremental Watermark Age (hours, max)"
+       },
+       "version": 2,
+       "widgetType": "counter"
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 48,
+      "width": 3,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "tblGoldWatermarks",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "gold_watermarks",
+         "fields": [
+          {
+           "name": "entity",
+           "expression": "`entity`"
+          },
+          {
+           "name": "watermark_ts",
+           "expression": "`watermark_ts`"
+          },
+          {
+           "name": "updated_ts",
+           "expression": "`updated_ts`"
+          },
+          {
+           "name": "source_data_age_hours",
+           "expression": "`source_data_age_hours`"
+          },
+          {
+           "name": "watermark_age_hours",
+           "expression": "`watermark_age_hours`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "frame": {
+        "showDescription": false,
+        "showTitle": true,
+        "title": "Incremental watermarks - audit.gold_watermarks (per gold entity)"
+       },
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "entity",
+          "displayName": "Entity",
+          "useForSearch": true,
+          "actions": {
+           "hover": {
+            "tooltipTemplate": "{{ @ }}",
+            "type": "tooltip"
+           }
+          }
+         },
+         {
+          "fieldName": "watermark_ts",
+          "displayName": "Watermark (silver _merged_ts)",
+          "useForSearch": false,
+          "actions": {
+           "hover": {
+            "tooltipTemplate": "{{ @ }}",
+            "type": "tooltip"
+           }
+          }
+         },
+         {
+          "fieldName": "updated_ts",
+          "displayName": "Last Advanced",
+          "useForSearch": false,
+          "actions": {
+           "hover": {
+            "tooltipTemplate": "{{ @ }}",
+            "type": "tooltip"
+           }
+          }
+         },
+         {
+          "fieldName": "source_data_age_hours",
+          "displayName": "Source Data Age (h)",
+          "useForSearch": false,
+          "actions": {
+           "hover": {
+            "tooltipTemplate": "{{ @ }}",
+            "type": "tooltip"
+           }
+          }
+         },
+         {
+          "fieldName": "watermark_age_hours",
+          "displayName": "Watermark Age (h)",
+          "useForSearch": false,
+          "actions": {
+           "hover": {
+            "tooltipTemplate": "{{ @ }}",
+            "type": "tooltip"
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "queryName": "main_query"
+       }
+      }
+     },
+     "position": {
+      "x": 3,
+      "y": 48,
+      "width": 9,
+      "height": 6
      }
     }
    ],

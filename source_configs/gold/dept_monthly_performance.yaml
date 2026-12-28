@@ -1,0 +1,90 @@
+# Gold entity: department-monthly sales performance (SCD1, incremental).
+# Second gold mart: monthly rollup of silver sales joined to the employee dimension
+# for department attribution. Distinct grain (month x department) and measure set
+# from employee_sales_daily. SCD1 keeps current values only (overwritten in place);
+# refresh: incremental recomputes only months whose source rows changed since the
+# last watermark in audit.gold_watermarks.
+entity: dept_monthly_performance
+description: 'Monthly gold mart: net sales, units, orders and average ticket per department per month, joined from silver sales facts and the employee dimension. Current-state (SCD1).'
+owner: data-engineering
+tags:
+  layer: gold
+  domain: sales
+  grain: month_department
+  consumer: agentic_ai
+sources:
+  - table: silver.sales
+    alias: s
+  - table: silver.employee
+    alias: e
+    join:
+      - 's.employee_key = e.employee_id'
+transformations:
+  - source: s
+    as: txn_month
+    expr: 'substring(cast(s.txn_date as string), 1, 7)'
+    type: STRING
+grain:
+  - col: s.txn_month
+    as: txn_month
+    type: STRING
+  - col: e.department_id
+    as: department_id
+    type: VARCHAR(10)
+measures:
+  - col: s.net_sales
+    agg: sum
+    as: total_net_sales
+    type: 'DECIMAL(18,2)'
+  - col: s.order_qty
+    agg: sum
+    as: total_units
+    type: BIGINT
+  - col: s.order_qty
+    agg: count
+    as: orders
+    type: BIGINT
+  - col: s.net_sales
+    agg: avg
+    as: avg_ticket
+    type: 'DECIMAL(18,2)'
+derived:
+  - as: net_per_order
+    expr: 'total_net_sales / orders'
+    type: DECIMAL(18,4)
+columns:
+  txn_month:
+    description: 'Transaction month (YYYY-MM, from silver.sales.txn_date); grain key.'
+    tags:
+      role: grain
+      time_dimension: 'true'
+  department_id:
+    description: 'Department identifier from the employee dimension; grain key.'
+    tags:
+      role: grain
+      business_key: 'true'
+  total_net_sales:
+    description: 'Sum of net sales amount for the department-month.'
+    tags:
+      measure: currency_usd
+  total_units:
+    description: 'Sum of ordered quantity for the department-month.'
+    tags:
+      measure: count
+  orders:
+    description: 'Number of sales line items for the department-month.'
+    tags:
+      measure: count
+  avg_ticket:
+    description: 'Average net sales per sales line item for the department-month.'
+    tags:
+      measure: currency_usd
+  net_per_order:
+    description: 'Derived: total net sales divided by orders for the department-month.'
+    tags:
+      measure: currency_usd
+table_options:
+  cluster_by: [txn_month]
+primary_key: [txn_month, department_id]
+history: scd1
+refresh: incremental

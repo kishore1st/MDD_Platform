@@ -1119,11 +1119,13 @@ def process_gold(cfg, run_id):
     else:
         # SCD1 / none / snapshot: NULL-safe (<=>) grain keys: NULL-key rows (e.g. a missed
         # dimension join) MERGE instead of re-INSERTing as duplicates on every run.
+        # exact-replace delete is a FULL-mode semantic: with incremental updates
+        # (only affected keys) BY-SOURCE would delete every untouched grain row
+        _del = "" if _inc_ok else "\n            WHEN NOT MATCHED BY SOURCE THEN DELETE"
         m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
             ON {_on}
             WHEN MATCHED THEN UPDATE SET *
-            WHEN NOT MATCHED THEN INSERT *
-            WHEN NOT MATCHED BY SOURCE THEN DELETE""").collect()[0]
+            WHEN NOT MATCHED THEN INSERT *{_del}""").collect()[0]
         n_written = int(m_row["num_affected_rows"])
     # optional snapshot history (history: snapshot): append-only per-run copy of the
     # entity state in <entity>__history for point-in-time analysis of the mart itself
@@ -1191,7 +1193,11 @@ def process_gold(cfg, run_id):
             _sm["dimensions"].append({"name": _nm, "expr": _nm, **({"comment": str(_dc)} if _dc else {})})
         for m in meas:
             _nm = str(m["as"]); _cm = _cols_meta.get(_nm) or {}
-            _e = {"name": _nm, "expr": f"{str(m['agg']).upper()}({_nm})"}
+            # the semantic model reads the PRE-AGGREGATED mart: re-aggregating a stored
+            # count must SUM the counts (COUNT would count mart rows, not business
+            # events); sum/min/max stay, avg keeps unweighted-average semantics
+            _smagg = "SUM" if str(m["agg"]).lower() == "count" else str(m["agg"]).upper()
+            _e = {"name": _nm, "expr": f"{_smagg}({_nm})"}
             if _cm.get("description"):
                 _e["comment"] = str(_cm["description"])
             if (_cm.get("tags") or {}).get("measure") == "currency_usd":
