@@ -39,7 +39,7 @@
 # MAGIC
 # MAGIC Run stages 1→5 in order. Add a new source by dropping a YAML config + a source folder and running the Config Loader job (new sources start active); no code changes needed.
 # MAGIC 
-# MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML into `config_files/gold/` and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed. Option surface: silver `sources` with `join` conditions (optional SCD2 `as_of` point-in-time) and per-source `exclude` columns; pre-aggregation `transformations` (whitelisted expressions, typed, referenced as `alias.column`); `grain`; structured `measures` with declared types; whitelisted `derived` expressions; `pii_columns` (tags + read-time masks on gold outputs); `table_options` (`cluster_by` — defaults to the first two grain keys — plus Delta `properties`); `history: snapshot` (append-only per-run `<entity>__history`); `refresh: full`. Changed outputs rebuild the target automatically (gold is derived and rebuildable).
+# MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML into `config_files/gold/` and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed. Option surface: silver `sources` with `join` conditions (optional SCD2 `as_of` point-in-time) and per-source `exclude` columns; pre-aggregation `transformations` (whitelisted expressions, typed, referenced as `alias.column`); `grain`; structured `measures` with declared types; whitelisted `derived` expressions; `pii_columns` (tags + read-time masks on gold outputs); `table_options` (`cluster_by` — defaults to the first two grain keys — plus Delta `properties`); `history`: `none`/`scd1` (current-state upsert, default) | `snapshot` (append-only per-run `<entity>__history`) | `scd2` (versioned rows `_valid_from`/`_valid_to`/`_is_current` in the table). `refresh: full`. Changed outputs rebuild the target automatically (gold is derived and rebuildable). AI readiness is enforced by the loader: table + per-column descriptions (table/column COMMENTs), `tags` (table and column TAGS), `primary_key` (NOT NULL grain + informational PRIMARY KEY) — metadata applied best-effort each run. Each run also regenerates a semantic model metric view `gold.<entity>_metrics` (dimensions = grain, measures = config aggregations, derived ratios via MEASURE(), SCD2 sources read current rows only).
 
 # COMMAND ----------
 
@@ -1011,12 +1011,15 @@ def process_gold(cfg, run_id):
     # follows the same rule (its snapshot rows are per-run copies, never unique data).
     _want = ([str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs] +
              [str(m['as']) for m in meas] + [str(d['as']) for d in ders])
+    _hist = str(cfg.get("history") or "none").lower()
+    if _hist == "scd2":
+        _want = _want + ["_valid_from", "_valid_to", "_is_current"]
     if spark.catalog.tableExists(tgt):
         _have = spark.sql(f"SELECT * FROM {tgt} LIMIT 0").columns
         if _have != _want:
             spark.sql(f"DROP TABLE {tgt}")
             print(f"gold {ent}: output schema changed - target rebuilt (gold is derived/rebuildable)")
-    if str(cfg.get("history") or "none").lower() == "snapshot" and spark.catalog.tableExists(f"{tgt}__history"):
+    if _hist == "snapshot" and spark.catalog.tableExists(f"{tgt}__history"):
         _hhave = spark.sql(f"SELECT * FROM {tgt}__history LIMIT 0").columns
         if _hhave != _want + ["_snapshot_ts", "_run_id"]:
             spark.sql(f"DROP TABLE {tgt}__history")
@@ -1039,26 +1042,126 @@ def process_gold(cfg, run_id):
     _props = _topts.get("properties") or {}
     tblprops = ("\n      TBLPROPERTIES (" +
                 ", ".join(f"'{k}' = '{v}'" for k, v in _props.items()) + ")") if _props else ""
+    _hist_cols = (",\n      _valid_from TIMESTAMP,\n      _valid_to TIMESTAMP,\n      _is_current BOOLEAN"
+                  if _hist == "scd2" else "")
     if not spark.catalog.tableExists(tgt):
-        spark.sql(f"CREATE TABLE IF NOT EXISTS {tgt} (\n      {ddl}\n){cluster}{tblprops}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {tgt} (\n      {ddl}{_hist_cols}\n){cluster}{tblprops}")
     updates.createOrReplaceTempView(f"gold_updates_{ent}")
-    # NULL-safe (<=>) grain keys: NULL-key rows (e.g. a missed dimension join) MERGE
-    # instead of re-INSERTing as duplicates on every run.
-    m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
-        ON {" AND ".join(f"t.{_gq(k)} <=> s.{_gq(k)}" for k in grain_keys)}
-        WHEN MATCHED THEN UPDATE SET *
-        WHEN NOT MATCHED THEN INSERT *
-        WHEN NOT MATCHED BY SOURCE THEN DELETE""").collect()[0]
-    n_written = int(m_row["num_affected_rows"])
+    _on = " AND ".join(f"t.{_gq(k)} <=> s.{_gq(k)}" for k in grain_keys)
+    if _hist == "scd2":
+        # SCD Type 2: only CURRENT rows match. A grain row whose measure/derived values
+        # changed is closed (_valid_to = run ts, _is_current = false) and its new version
+        # is inserted as the current one; unchanged rows and closed history are untouched
+        # and there is no BY-SOURCE delete (history is never destroyed). New grain rows
+        # start at version 1 (_valid_from = run ts, _valid_to NULL, _is_current true).
+        _scd_ts = datetime.datetime.now()
+        _mcols = [str(m['as']) for m in meas] + [str(d['as']) for d in ders]
+        _chg = " AND ".join(f"NOT (t.{_gq(c)} <=> s.{_gq(c)})" for c in _mcols) or "FALSE"
+        _ins_cols = ", ".join(f"s.{_gq(c)}" for c in _want[:len(_want) - 3])
+        _tgt_cols = ", ".join(_gq(c) for c in _want[:len(_want) - 3])
+        m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
+            ON {_on} AND t._is_current
+            WHEN MATCHED AND ({_chg}) THEN UPDATE SET t._valid_to = timestamp'{_scd_ts}', t._is_current = false
+            WHEN NOT MATCHED THEN INSERT ({_tgt_cols}, _valid_from, _valid_to, _is_current)
+            VALUES ({_ins_cols}, timestamp'{_scd_ts}', NULL, true)""").collect()[0]
+        _newv = spark.sql(f"""INSERT INTO {tgt}
+            SELECT {_ins_cols}, timestamp'{_scd_ts}', NULL, true FROM gold_updates_{ent} s
+            WHERE EXISTS (SELECT 1 FROM {tgt} t WHERE {_on} AND t._is_current = false AND t._valid_to = timestamp'{_scd_ts}')""").collect()
+        n_closed = int(m_row["num_affected_rows"])
+        n_newver = int(_newv[0]["num_affected_rows"]) if _newv else 0
+        n_written = n_closed + n_newver
+        print(f"gold {ent}: SCD2 - {n_closed} row(s) merged (closed/inserted v1), {n_newver} new version(s)")
+    else:
+        # SCD1 / none / snapshot: NULL-safe (<=>) grain keys: NULL-key rows (e.g. a missed
+        # dimension join) MERGE instead of re-INSERTing as duplicates on every run.
+        m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
+            ON {_on}
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT *
+            WHEN NOT MATCHED BY SOURCE THEN DELETE""").collect()[0]
+        n_written = int(m_row["num_affected_rows"])
     # optional snapshot history (history: snapshot): append-only per-run copy of the
     # entity state in <entity>__history for point-in-time analysis of the mart itself
-    if str(cfg.get("history") or "none").lower() == "snapshot":
+    if _hist == "snapshot":
         htgt = f"{tgt}__history"
         if not spark.catalog.tableExists(htgt):
             spark.sql(f"CREATE TABLE IF NOT EXISTS {htgt} (\n      {ddl},\n      _snapshot_ts TIMESTAMP, _run_id STRING\n){cluster}{tblprops}")
         updates.select("*", F.lit(datetime.datetime.now()).cast("timestamp").alias("_snapshot_ts"),
                        F.lit(run_id).alias("_run_id")).write.mode("append").saveAsTable(htgt)
         print(f"gold {ent}: history snapshot appended to {ent}__history")
+    # AI-readiness metadata: table/column comments + tags, NOT NULL grain, informational
+    # PRIMARY KEY. Best-effort per statement (metadata never fails the build).
+    _cols_meta = cfg.get("columns") or {}
+    _outs_data = _want[:len(_want) - 3] if _hist == "scd2" else list(_want)
+    _stmts = []
+    if str(cfg.get("description") or "").strip():
+        _stmts.append(f"COMMENT ON TABLE {tgt} IS '" + str(cfg['description']).strip().replace("'", "''") + "'")
+    for _tk, _tv in (cfg.get("tags") or {}).items():
+        _stmts.append(f"ALTER TABLE {tgt} SET TAGS ('{_tk}'='{_tv}')")
+    for _cn in _outs_data:
+        _cm = _cols_meta.get(_cn) or {}
+        _cd = str(_cm.get("description") or "").strip().replace("'", "''")
+        if _cd:
+            _stmts.append(f"ALTER TABLE {tgt} ALTER COLUMN {_gq(_cn)} COMMENT '" + _cd + "'")
+        for _tk, _tv in (_cm.get("tags") or {}).items():
+            _stmts.append(f"ALTER TABLE {tgt} ALTER COLUMN {_gq(_cn)} SET TAGS ('{_tk}'='{_tv}')")
+    for _gn in grain_keys:
+        _stmts.append(f"ALTER TABLE {tgt} ALTER COLUMN {_gq(_gn)} SET NOT NULL")
+    _pk = [str(p) for p in (cfg.get("primary_key") or [])] or grain_keys
+    _stmts.append(f"ALTER TABLE {tgt} DROP CONSTRAINT IF EXISTS pk_{ent}")
+    _stmts.append(f"ALTER TABLE {tgt} ADD CONSTRAINT pk_{ent} PRIMARY KEY({', '.join(_gq(p) for p in _pk)})")
+    for _st in _stmts:
+        try:
+            spark.sql(_st)
+        except Exception as _me:
+            print(f"gold {ent}: metadata skipped - {str(_me)[:160]}")
+    # Semantic model (Agentic AI / Genie / BI-ready Unity Catalog metric view), GENERATED
+    # from the same config so definitions can never drift from the table: grain outputs
+    # become dimensions (comment from columns.<name>.description), measures keep their
+    # config aggregation, derived ratios recompose MEASURE()s, currency_usd-tagged
+    # measures get USD formatting, and SCD2 sources read current rows only. First run
+    # CREATEs; later runs ALTER (preserving grants on the view).
+    try:
+        import yaml as _yml
+        _sm_name = f"{CAT}.gold.{ent}_metrics"
+        _src = ("SELECT " + ", ".join(_gq(c) for c in _outs_data) + " FROM " + tgt +
+                (" WHERE _is_current" if _hist == "scd2" else ""))
+        _mset = {str(m["as"]) for m in meas}
+        _sm = {"version": 1.1, "source": _src,
+               "comment": str(cfg.get("description") or f"Semantic model for gold entity {ent} (generated by the MDD framework from the gold config)."),
+               "dimensions": [], "measures": []}
+        for _nm in [str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs]:
+            _dc = (_cols_meta.get(_nm) or {}).get("description")
+            _sm["dimensions"].append({"name": _nm, "expr": _nm, **({"comment": str(_dc)} if _dc else {})})
+        for m in meas:
+            _nm = str(m["as"]); _cm = _cols_meta.get(_nm) or {}
+            _e = {"name": _nm, "expr": f"{str(m['agg']).upper()}({_nm})"}
+            if _cm.get("description"):
+                _e["comment"] = str(_cm["description"])
+            if (_cm.get("tags") or {}).get("measure") == "currency_usd":
+                _e["format"] = {"type": "currency", "currency_code": "USD"}
+            _sm["measures"].append(_e)
+        for d in ders:
+            _nm = str(d["as"]); _cm = _cols_meta.get(_nm) or {}
+            _rm = _gre.fullmatch(r"\s*([A-Za-z_]\w*)\s*/\s*([A-Za-z_]\w*)\s*", str(d["expr"]))
+            if _rm and _rm.group(1) in _mset and _rm.group(2) in _mset:
+                _expr = f"MEASURE({_rm.group(1)}) / MEASURE({_rm.group(2)})"
+            else:
+                _expr = f"AVG({_nm})"
+            _e = {"name": _nm, "expr": _expr}
+            if _cm.get("description"):
+                _e["comment"] = str(_cm["description"])
+            if (_cm.get("tags") or {}).get("measure") == "currency_usd":
+                _e["format"] = {"type": "currency", "currency_code": "USD"}
+            _sm["measures"].append(_e)
+        _sm_yaml = _yml.safe_dump(_sm, sort_keys=False, default_flow_style=False, allow_unicode=True)
+        _sm_exists = spark.catalog.tableExists(_sm_name)
+        _sm_ddl = (f"ALTER VIEW {_sm_name} AS $$\n{_sm_yaml}$$" if _sm_exists else
+                   f"CREATE VIEW {_sm_name}\nWITH METRICS\nLANGUAGE YAML\nAS $$\n{_sm_yaml}$$")
+        spark.sql(_sm_ddl)
+        print(f"gold {ent}: semantic model {'updated' if _sm_exists else 'created'} -> {_sm_name}")
+    except Exception as _se:
+        print(f"gold {ent}: semantic model skipped - {str(_se)[:160]}")
     spark.sql(f"""INSERT INTO {CAT}.audit.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)

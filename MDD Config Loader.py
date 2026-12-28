@@ -231,15 +231,50 @@ def validate_gold_entity(cfg):
             raise _bad("pii_columns", ent, f"{_pc!r} must be a grain/measure/derived output name")
         if str(_pt) not in MASK_FN:
             raise _bad("pii_columns", ent, f"{_pc}: category {_pt!r} not in {sorted(MASK_FN)}")
-    # history: none (default) | snapshot — append-only per-run <entity>__history table
+    # --- AI-readiness metadata (required, strict): table description, per-output
+    # descriptions, tags, primary key, and SCD mode. These make the gold table
+    # self-describing for agentic AI / Genie / semantic models: the table carries a
+    # COMMENT, every column a COMMENT and optional tags, the grain a NOT NULL +
+    # informational PRIMARY KEY, and history one of:
+    #   none | scd1  - current-state upsert (SCD Type 1, the default)
+    #   snapshot     - append-only per-run <entity>__history copies
+    #   scd2         - versioned rows in the table itself (_valid_from/_valid_to/_is_current)
     _hist = str(cfg.get("history") or "none").lower()
-    if _hist not in ("none", "snapshot"):
-        raise _bad("history", ent, f"{_hist!r} not supported (none | snapshot)")
+    if _hist not in ("none", "scd1", "snapshot", "scd2"):
+        raise _bad("history", ent, f"{_hist!r} not supported (none | scd1 | snapshot | scd2)")
+    def _chk_tags(scope, tags):
+        if not isinstance(tags, dict):
+            raise _bad(scope, ent, "tags must be a mapping of tag name -> simple string value")
+        for _tk, _tv in tags.items():
+            if not _NAME_RE.fullmatch(str(_tk)) or not str(_tv) or any(_ch in str(_tv) for _ch in "\"'"):
+                raise _bad(scope, ent, f"tag {_tk!r}={_tv!r} (identifier key, quote-free string value)")
+    _desc = str(cfg.get("description") or "").strip()
+    if not _desc:
+        raise _bad("description", ent, "- REQUIRED for AI readiness (becomes the table COMMENT)")
+    _chk_tags("tags", cfg.get("tags") or {})
+    _pk = [str(p) for p in (cfg.get("primary_key") or [])]
+    for _p in _pk:
+        if _p not in outs:
+            raise _bad("primary_key", ent, f"{_p!r} must be a grain/measure/derived output name")
+    if len(set(_pk)) != len(_pk):
+        raise _bad("primary_key", ent, f"duplicate columns {_pk}")
+    _cols = cfg.get("columns") or {}
+    if not isinstance(_cols, dict):
+        raise _bad("columns", ent, "must be a mapping of output name -> {description, tags}")
+    _n_doc = 0
+    for _cn in sorted(outs):
+        _cs = _cols.get(_cn)
+        if not isinstance(_cs, dict) or not str(_cs.get("description") or "").strip():
+            raise _bad("columns", ent, f"'{_cn}' - description REQUIRED for AI readiness (columns.{_cn}.description)")
+        _n_doc += 1
+        _chk_tags(f"columns.{_cn}", _cs.get("tags") or {})
     rf = str(cfg.get("refresh", "full")).lower()
     if rf != "full":
         raise _bad("refresh", ent, f"'{rf}' not supported yet (P1: full only; incremental affected-groups mode lands with the optimization phase)")
     print(f"gold {ent}: validated ({len(srcs)} source(s), {len(cfg.get('measures') or [])} measure(s), "
-          f"{len(cfg.get('derived') or [])} derived, {len(cfg.get('transformations') or [])} transformation(s), history={_hist})")
+          f"{len(cfg.get('derived') or [])} derived, {len(cfg.get('transformations') or [])} transformation(s), "
+          f"history={_hist}, {_n_doc}/{len(outs)} outputs documented, {len(cfg.get('tags') or {})} table tag(s), "
+          f"pk={_pk or "grain"})")
 
 def load_configs():
     """Read all YAML configs from the volume and MERGE into the control tables (idempotent).
