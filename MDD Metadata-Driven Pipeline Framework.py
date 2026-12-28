@@ -989,6 +989,41 @@ def process_gold(cfg, run_id):
             eq = F.expr(f"{_gq(l)} = {_gq(r)}")
             cond = eq if cond is None else (cond & eq)
         df = df.join(rdf, cond, "left")
+    # refresh: incremental — recompute ONLY the grain keys touched since the last
+    # watermark (any source row with _merged_ts > watermark). Sources without a
+    # _merged_ts column fall back to a full recompute for that run. The hourly
+    # orchestration cron makes this an hourly incremental job; refresh: full keeps
+    # the exact-replace mode (SCD2 merge itself is unchanged — only the updates set
+    # shrinks to the affected keys).
+    _refresh = str(cfg.get("refresh") or "full").lower()
+    _wm_tbl = f"{CAT}.audit.gold_watermarks"
+    _inc_note, _inc_ok = "", False
+    if _refresh == "incremental":
+        _als = [str(s.get("alias") or str(s["table"]).split(".")[1]) for s in srcs]
+        try:
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {_wm_tbl} (entity STRING, watermark_ts TIMESTAMP, updated_ts TIMESTAMP) USING DELTA")
+        except Exception as _we:
+            print(f"gold {ent}: watermark table skipped - {str(_we)[:160]}")
+        _wm = None
+        if spark.catalog.tableExists(_wm_tbl):
+            _wr = spark.sql(f"SELECT watermark_ts FROM {_wm_tbl} WHERE entity = '{ent}'").collect()
+            _wm = _wr[0][0] if _wr else None
+        if not all(f"{_a}._merged_ts" in df.columns for _a in _als):
+            _inc_note = "incremental skipped this run - a source lacks _merged_ts (full recompute)"
+            print(f"gold {ent}: {_inc_note}")
+        else:
+            _inc_ok = True
+            df.createOrReplaceTempView(f"gold_joined_{ent}")
+            _kcols = ", ".join(f"{_gq(gc['col'])} AS k{i}" for i, gc in enumerate(grain_specs))
+            _jcond = " AND ".join(f"j.{_gq(gc['col'])} <=> a.k{i}" for i, gc in enumerate(grain_specs))
+            if _wm is None:
+                _aff_sql = f"SELECT DISTINCT {_kcols} FROM gold_joined_{ent}"
+                _inc_note = "incremental cold start - full grain computed, watermark initialized"
+            else:
+                _chg = " OR ".join(f"{_gq(f'{_a}._merged_ts')} > timestamp'{_wm}'" for _a in _als)
+                _aff_sql = f"SELECT DISTINCT {_kcols} FROM gold_joined_{ent} WHERE {_chg}"
+                _inc_note = f"incremental - grain keys with source _merged_ts > timestamp'{_wm}'"
+            df = spark.sql(f"SELECT j.* FROM gold_joined_{ent} j JOIN ({_aff_sql}) a ON {_jcond}")
     # aggregate: grain + one untyped output per measure (typing happens in the projection)
     if meas:
         agg = df.groupBy(*[F.expr(_gq(gc["col"])) for gc in grain_specs]).agg(*[
@@ -1064,7 +1099,9 @@ def process_gold(cfg, run_id):
         # start at version 1 (_valid_from = run ts, _valid_to NULL, _is_current true).
         _scd_ts = datetime.datetime.now()
         _mcols = [str(m['as']) for m in meas] + [str(d['as']) for d in ders]
-        _chg = " AND ".join(f"NOT (t.{_gq(c)} <=> s.{_gq(c)})" for c in _mcols) or "FALSE"
+        # ANY measure/derived change (OR, not AND) must produce a new SCD2 version —
+        # AND-semantics silently ignored changes that did not move every measure at once
+        _chg = " OR ".join(f"NOT (t.{_gq(c)} <=> s.{_gq(c)})" for c in _mcols) or "FALSE"
         _ins_cols = ", ".join(f"s.{_gq(c)}" for c in _want[:len(_want) - 3])
         _tgt_cols = ", ".join(_gq(c) for c in _want[:len(_want) - 3])
         m_row = spark.sql(f"""MERGE INTO {tgt} t USING gold_updates_{ent} s
@@ -1097,6 +1134,17 @@ def process_gold(cfg, run_id):
         updates.select("*", F.lit(datetime.datetime.now()).cast("timestamp").alias("_snapshot_ts"),
                        F.lit(run_id).alias("_run_id")).write.mode("append").saveAsTable(htgt)
         print(f"gold {ent}: history snapshot appended to {ent}__history")
+    # advance the incremental watermark ONLY after a successful MERGE — a failed run
+    # leaves it in place so the next run reprocesses the same window (at-least-once)
+    if _inc_ok:
+        _als = [str(s.get("alias") or str(s["table"]).split(".")[1]) for s in srcs]
+        _nwm = spark.sql(f"""SELECT greatest({", ".join(f"max({_gq(f'{_a}._merged_ts')})" for _a in _als)}) AS wm
+                             FROM gold_joined_{ent}""").collect()[0]["wm"]
+        if _nwm is not None:
+            spark.sql(f"DELETE FROM {_wm_tbl} WHERE entity = '{ent}'")
+            spark.sql(f"INSERT INTO {_wm_tbl} VALUES ('{ent}', timestamp'{_nwm}', current_timestamp())")
+            _inc_note += f"; watermark -> timestamp'{_nwm}'"
+            print(f"gold {ent}: watermark advanced to {_nwm}")
     # AI-readiness metadata: table/column comments + tags, NOT NULL grain, informational
     # PRIMARY KEY. Best-effort per statement (metadata never fails the build).
     _cols_meta = cfg.get("columns") or {}
@@ -1187,9 +1235,10 @@ def process_gold(cfg, run_id):
     spark.sql(f"""INSERT INTO {CAT}.audit.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
-      SELECT '{run_id}', '{ent}', 'gold', 'success', {n_read}, {n_written}, 0, 0, 0, NULL,
+      SELECT '{run_id}', '{ent}', 'gold', 'success', {n_read}, {n_written}, 0, 0, 0,
+             {("'" + _inc_note.replace("'", "''") + "'") if _inc_note else "NULL"},
              timestamp'{t0}', timestamp'{datetime.datetime.now()}', NULL""")
-    print(f"gold {ent}: {n_written} affected row(s) at grain ({', '.join(grain_keys)})")
+    print(f"gold {ent}: {n_written} affected row(s) at grain ({', '.join(grain_keys)})" + (f" [{_inc_note}]" if _inc_note else ""))
 
 # Gold build loop — runs after the silver loop (Stage 3), independently contained per entity.
 _gold_ok, _gold_fail = 0, 0

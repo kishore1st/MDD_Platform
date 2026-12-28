@@ -86,4 +86,6 @@ table_options:
     delta.targetFileSize: 128mb
 primary_key: [txn_date, department_id]
 history: scd2
-refresh: full
+# incremental: hourly orchestration recomputes only grain keys whose source rows
+# changed (_merged_ts) since the last watermark in audit.gold_watermarks
+refresh: incremental

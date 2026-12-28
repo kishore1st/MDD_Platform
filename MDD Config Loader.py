@@ -242,6 +242,11 @@ def validate_gold_entity(cfg):
     _hist = str(cfg.get("history") or "none").lower()
     if _hist not in ("none", "scd1", "snapshot", "scd2"):
         raise _bad("history", ent, f"{_hist!r} not supported (none | scd1 | snapshot | scd2)")
+    # refresh mode: full = whole-source recompute (default); incremental = recompute
+    # only grain keys with source _merged_ts past the entity watermark (hourly-friendly)
+    _ref = str(cfg.get("refresh") or "full").lower()
+    if _ref not in ("full", "incremental"):
+        raise _bad("refresh", ent, f"{_ref!r} not supported (full | incremental)")
     def _chk_tags(scope, tags):
         if not isinstance(tags, dict):
             raise _bad(scope, ent, "tags must be a mapping of tag name -> simple string value")
@@ -268,9 +273,6 @@ def validate_gold_entity(cfg):
             raise _bad("columns", ent, f"'{_cn}' - description REQUIRED for AI readiness (columns.{_cn}.description)")
         _n_doc += 1
         _chk_tags(f"columns.{_cn}", _cs.get("tags") or {})
-    rf = str(cfg.get("refresh", "full")).lower()
-    if rf != "full":
-        raise _bad("refresh", ent, f"'{rf}' not supported yet (P1: full only; incremental affected-groups mode lands with the optimization phase)")
     print(f"gold {ent}: validated ({len(srcs)} source(s), {len(cfg.get('measures') or [])} measure(s), "
           f"{len(cfg.get('derived') or [])} derived, {len(cfg.get('transformations') or [])} transformation(s), "
           f"history={_hist}, {_n_doc}/{len(outs)} outputs documented, {len(cfg.get('tags') or {})} table tag(s), "
