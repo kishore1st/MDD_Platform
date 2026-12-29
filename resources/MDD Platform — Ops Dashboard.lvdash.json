@@ -475,6 +475,20 @@
    "queryLines": [
     "SELECT source_type, count(*) AS sources, concat_ws(', ', sort_array(collect_list(source_name))) AS source_names, max(updated_ts) AS registry_refreshed FROM vulcan_mdd.audit.source_registry WHERE active GROUP BY source_type ORDER BY source_type\n"
    ]
+  },
+  {
+   "name": "gold_lineage_gaps",
+   "displayName": "gold_lineage_gaps",
+   "queryLines": [
+    "SELECT count(*) AS lineage_gaps FROM vulcan_mdd.ops.v_gold_lineage WHERE lineage_status <> 'ok'\n"
+   ]
+  },
+  {
+   "name": "gold_lineage_detail",
+   "displayName": "gold_lineage_detail",
+   "queryLines": [
+    "SELECT entity, mart_table, configured_source, source_alias, join_condition, lineage_events_30d, last_lineage_event, lineage_status FROM vulcan_mdd.ops.v_gold_lineage ORDER BY entity, configured_source\n"
+   ]
   }
  ],
  "pages": [
@@ -7477,7 +7491,8 @@
       "multilineTextboxSpec": {
        "lines": [
         "## Gold Layer\n",
-        "Config-driven aggregates: YAML in config_files/gold/ loads into config.gold_configs, and the framework MERGEs each entity into gold.<entity> - refresh: full recomputes every grain row; refresh: incremental (hourly cron) recomputes only grain keys whose silver rows changed past the entity watermark in audit.gold_watermarks. Gold is derived and rebuildable - a config schema change rebuilds the target automatically.\n"
+        "Config-driven aggregates: YAML in config_files/gold/ loads into config.gold_configs, and the framework MERGEs each entity into gold.<entity> - refresh: full recomputes every grain row; refresh: incremental (hourly cron) recomputes only grain keys whose silver rows changed past the entity watermark in audit.gold_watermarks. Gold is derived and rebuildable - a config schema change rebuilds the target automatically.\n",
+        "Silver\u2192Gold lineage checks: ops view `v_gold_lineage` compares each entity's configured silver sources (`config.gold_configs`) against Unity Catalog's observed lineage (`system.access.table_lineage`, 30-day window) \u2014 the gaps counter must stay 0.\n"
        ]
       }
      },
@@ -8582,6 +8597,280 @@
      "position": {
       "x": 3,
       "y": 48,
+      "width": 9,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "cGoldLineage",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "gold_lineage_gaps",
+         "fields": [
+          {
+           "name": "lineage_gaps",
+           "expression": "`lineage_gaps`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "target": {
+         "displayName": "lineage_gaps",
+         "fieldName": "lineage_gaps"
+        }
+       },
+       "frame": {
+        "showDescription": false,
+        "showTitle": true,
+        "title": "Silver\u2192Gold Lineage Gaps (red if > 0)"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 54,
+      "width": 3,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "tblGoldLineage",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "gold_lineage_detail",
+         "fields": [
+          {
+           "name": "entity",
+           "expression": "`entity`"
+          },
+          {
+           "name": "configured_source",
+           "expression": "`configured_source`"
+          },
+          {
+           "name": "join_condition",
+           "expression": "`join_condition`"
+          },
+          {
+           "name": "lineage_events_30d",
+           "expression": "`lineage_events_30d`"
+          },
+          {
+           "name": "last_lineage_event",
+           "expression": "`last_lineage_event`"
+          },
+          {
+           "name": "lineage_status",
+           "expression": "`lineage_status`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 1,
+       "widgetType": "table",
+       "allowHTMLByDefault": false,
+       "itemsPerPage": 10,
+       "paginationSize": "default",
+       "condensed": true,
+       "withRowNumber": false,
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "entity",
+          "displayName": "entity",
+          "title": "Entity",
+          "visible": true,
+          "order": 100000,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "configured_source",
+          "displayName": "configured_source",
+          "title": "Configured Source",
+          "visible": true,
+          "order": 100001,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "join_condition",
+          "displayName": "join_condition",
+          "title": "Join Condition",
+          "visible": true,
+          "order": 100002,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "lineage_events_30d",
+          "displayName": "lineage_events_30d",
+          "title": "Lineage Events (30d)",
+          "visible": true,
+          "order": 100003,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "right",
+          "type": "integer",
+          "displayAs": "number",
+          "numberFormat": "#,##0"
+         },
+         {
+          "fieldName": "last_lineage_event",
+          "displayName": "last_lineage_event",
+          "title": "Last Lineage Event",
+          "visible": true,
+          "order": 100004,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "lineage_status",
+          "displayName": "lineage_status",
+          "title": "Status",
+          "visible": true,
+          "order": 100005,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         }
+        ],
+        "invisibleColumns": []
+       },
+       "frame": {
+        "showDescription": false,
+        "showTitle": true,
+        "title": "Silver\u2192Gold Lineage (configured sources vs Unity Catalog lineage) \u2014 ops.v_gold_lineage"
+       }
+      }
+     },
+     "position": {
+      "x": 3,
+      "y": 54,
       "width": 9,
       "height": 6
      }
