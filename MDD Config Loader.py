@@ -330,6 +330,31 @@ def load_configs():
             WHEN NOT MATCHED THEN INSERT *""")
     # NOTE: active flag deliberately NOT updated on MATCHED — reloads never reactivate
     # sources deactivated in the control table. New YAMLs start active.
+    # audit.source_registry: master inventory of every source, distinguishing FILE
+    # sources (landing volume + Auto Loader bronze) from DATABASE sources (Lakeflow
+    # Connect CDC tables the connector writes directly into bronze). Built from the
+    # control table AFTER the MERGE so active flags are current; one row per source,
+    # refreshed on every config load (the orchestration runs this loader hourly).
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.source_registry (
+      source_name STRING COMMENT 'Source name (bronze/silver table stem)',
+      source_type STRING COMMENT 'files = landing-volume Auto Loader | database = Lakeflow Connect CDC table',
+      bronze_target STRING, silver_target STRING, quarantine_target STRING,
+      watermark_column STRING COMMENT 'Incremental watermark column: _ingest_ts (files) or the CDC change timestamp (database)',
+      business_keys STRING, active BOOLEAN, updated_ts TIMESTAMP)""")
+    _regs = [(c["source_name"], str(c.get("source_type") or "files").lower(),
+              bronze_target(c), silver_target(c), quarantine_target(c),
+              str((c.get("bronze") or {}).get("watermark_column") or "_ingest_ts"),
+              json.dumps(c.get("business_keys") or []), bool(r["active"]), datetime.datetime.now())
+             for r in spark.sql(f"SELECT config, active FROM {CAT}.config.pipeline_configs").collect()
+             for c in [json.loads(r["config"])]]
+    _rd = spark.createDataFrame(_regs,
+        "source_name string, source_type string, bronze_target string, silver_target string, quarantine_target string, watermark_column string, business_keys string, active boolean, updated_ts timestamp")
+    _rd.createOrReplaceTempView("registry_updates")
+    spark.sql(f"""MERGE INTO {CAT}.audit.source_registry t USING registry_updates s
+      ON t.source_name = s.source_name
+      WHEN MATCHED THEN UPDATE SET *
+      WHEN NOT MATCHED THEN INSERT *""")
+    print(f"audit.source_registry refreshed ({len(_regs)} source(s))")
 
 def get_active_configs():
     return [json.loads(r["config"]) for r in spark.sql(

@@ -468,6 +468,13 @@
    "queryLines": [
     "SELECT entity, watermark_ts, updated_ts, round((unix_timestamp(now()) - unix_timestamp(watermark_ts)) / 3600.0, 1) AS source_data_age_hours, round((unix_timestamp(now()) - unix_timestamp(updated_ts)) / 3600.0, 1) AS watermark_age_hours FROM vulcan_mdd.audit.gold_watermarks ORDER BY entity\n"
    ]
+  },
+  {
+   "name": "source_type_summary",
+   "displayName": "source_type_summary",
+   "queryLines": [
+    "SELECT source_type, count(*) AS sources, concat_ws(', ', sort_array(collect_list(source_name))) AS source_names, max(updated_ts) AS registry_refreshed FROM vulcan_mdd.audit.source_registry WHERE active GROUP BY source_type ORDER BY source_type\n"
+   ]
   }
  ],
  "pages": [
@@ -481,8 +488,7 @@
       "multilineTextboxSpec": {
        "lines": [
         "# MDD Platform \u2014 Ops Dashboard\n",
-        "Metadata-driven CSV pipeline (bronze \u2192 data quality \u2192 silver, with quarantine & schema-drift rescue), orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Every widget queries governed views in `vulcan_mdd.ops` only.\n",
-        "**Color key:** \ud83d\udfe2 ok \u00b7 \ud83d\udfe1 warning \u00b7 \ud83d\udd34 critical\n"
+        "Metadata-driven pipeline \u2014 FILE sources (landing volume + Auto Loader) and DATABASE sources (Lakeflow Connect CDC into bronze), then bronze \u2192 data quality \u2192 silver with quarantine & schema-drift rescue, orchestrated hourly by the job **MDD Pipeline Orchestration Job**. Widgets query governed views/tables in `vulcan_mdd.ops` and `vulcan_mdd.audit`.**Color key:** \ud83d\udfe2 ok \u00b7 \ud83d\udfe1 warning \u00b7 \ud83d\udd34 critical\n"
        ]
       }
      },
@@ -1265,6 +1271,175 @@
       "y": 8,
       "width": 3,
       "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "tblSourceType",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "source_type_summary",
+         "fields": [
+          {
+           "name": "source_type",
+           "expression": "`source_type`"
+          },
+          {
+           "name": "sources",
+           "expression": "`sources`"
+          },
+          {
+           "name": "source_names",
+           "expression": "`source_names`"
+          },
+          {
+           "name": "registry_refreshed",
+           "expression": "`registry_refreshed`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 1,
+       "widgetType": "table",
+       "allowHTMLByDefault": false,
+       "itemsPerPage": 10,
+       "paginationSize": "default",
+       "condensed": true,
+       "withRowNumber": false,
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "source_type",
+          "displayName": "source_type",
+          "title": "Source Type",
+          "visible": true,
+          "order": 100000,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "sources",
+          "displayName": "sources",
+          "title": "Sources",
+          "visible": true,
+          "order": 100001,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "right",
+          "type": "integer",
+          "displayAs": "number",
+          "numberFormat": "#,##0"
+         },
+         {
+          "fieldName": "source_names",
+          "displayName": "source_names",
+          "title": "Source Names",
+          "visible": true,
+          "order": 100002,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         },
+         {
+          "fieldName": "registry_refreshed",
+          "displayName": "registry_refreshed",
+          "title": "Registry Refreshed",
+          "visible": true,
+          "order": 100003,
+          "allowSearch": false,
+          "allowHTML": false,
+          "highlightLinks": false,
+          "useMonospaceFont": false,
+          "preserveWhitespace": false,
+          "imageUrlTemplate": "{{ @ }}",
+          "imageTitleTemplate": "{{ @ }}",
+          "imageWidth": "",
+          "imageHeight": "",
+          "linkUrlTemplate": "{{ @ }}",
+          "linkTextTemplate": "{{ @ }}",
+          "linkTitleTemplate": "{{ @ }}",
+          "linkOpenInNewTab": true,
+          "booleanValues": [
+           "false",
+           "true"
+          ],
+          "alignContent": "left",
+          "type": "string",
+          "displayAs": "string",
+          "dateTimeFormat": "YYYY-MM-DD HH:mm"
+         }
+        ],
+        "invisibleColumns": []
+       },
+       "frame": {
+        "showDescription": false,
+        "showTitle": true,
+        "title": "Sources by Type (files vs Lakeflow Connect CDC) \u2014 audit.source_registry"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 16,
+      "width": 6,
+      "height": 4
      }
     }
    ],
