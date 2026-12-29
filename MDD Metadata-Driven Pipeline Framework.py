@@ -532,6 +532,12 @@ run_id = "run_" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
 import time; t0 = time.time()
 for cfg in get_active_configs():
     try:
+        if str(cfg.get("source_type") or "files").lower() == "database":
+            # source_type: database — bronze.<source> is written directly by a Lakeflow
+            # Connect managed pipeline (CDC); the framework's file ingestion is skipped
+            # and Stage 3 consumes the connector table through the standard contract.
+            print(f"{cfg['source_name']}: bronze skipped (source_type: database - Lakeflow Connect owns the bronze table)")
+            continue
         fmt = str(cfg.get("format") or "csv").lower()
         if fmt in ("xlsx", "xls", "json", "xml", "parquet") or str((cfg.get("options") or {}).get("delimiter", ",")).lower() == "auto":
             # non-CSV formats and 'auto' delimiter sources ride the batch provenance
@@ -632,6 +638,19 @@ def process_silver(cfg, run_id):
     passers deduped on business keys -> MERGE (SCD1) into silver."""
     start_ts = datetime.datetime.now()
     src, keys = cfg["source_name"], silver_dedup_keys(cfg)
+    # source_type: database — bronze is a connector-managed CDC table (Lakeflow Connect
+    # writes {CAT}.bronze.<src> directly). Defer until the connector's first run creates
+    # it (same deferred pattern gold uses for missing silver sources).
+    _db = str(cfg.get("source_type") or "files").lower() == "database"
+    if _db and not spark.catalog.tableExists(f"{CAT}.bronze.{src}"):
+        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+          (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
+           rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
+          SELECT '{run_id}', '{src}', 'silver', 'success', 0, 0, 0, 0, 0,
+                 'deferred - bronze CDC table {CAT}.bronze.{src} not created yet (run the Lakeflow Connect pipeline)',
+                 timestamp'{start_ts}', timestamp'{datetime.datetime.now()}', NULL""")
+        print(f"{src}: deferred (bronze CDC table not created yet)")
+        return
     excluded = silver_excluded(cfg)
     if excluded - {c["name"] for c in cfg["columns"]}:
         raise ValueError(f"{src}: silver.exclude_columns references unknown columns {sorted(excluded - {c['name'] for c in cfg['columns']})}")
@@ -686,7 +705,24 @@ def process_silver(cfg, run_id):
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.quarantine.{src} (
       {qcols}, _rescued_data STRING, _source_file STRING, _ingest_ts TIMESTAMP,
       _batch_id STRING, _failed_rules ARRAY<STRING>, _quarantine_ts TIMESTAMP)""")
-    df = (spark.table(f"{CAT}.bronze.{src}").where(F.col("_ingest_ts") > F.lit(get_watermark(src)))
+    # source_type: database — the bronze table is a Lakeflow Connect CDC table carrying
+    # the source change timestamp (bronze.watermark_column, default _ingest_ts) instead
+    # of Auto Loader file metadata. Normalize to the canonical bronze column contract
+    # (_ingest_ts = change ts; _rescued_data/_source_file/_batch_id/_file_mtime = NULL)
+    # and compute _row_hash with the same xxhash64 formula write_bronze uses (configured
+    # columns only) — so DQ / quarantine / dedup / SCD MERGE / watermark advance stay
+    # identical to the file path.
+    _wm_col = str((cfg.get("bronze") or {}).get("watermark_column") or "_ingest_ts")
+    _bdf = spark.table(f"{CAT}.bronze.{src}")
+    if _db:
+        _bdf = (_bdf.withColumn("_ingest_ts", F.col(_wm_col).cast("timestamp"))
+                    .withColumn("_rescued_data", F.lit(None).cast("string"))
+                    .withColumn("_source_file", F.lit(None).cast("string"))
+                    .withColumn("_file_mtime", F.lit(None).cast("timestamp"))
+                    .withColumn("_batch_id", F.lit(None).cast("string"))
+                    .withColumn("_row_hash",
+                        F.xxhash64(F.concat_ws("||", *[F.col(f"`{c['name']}`") for c in cfg["columns"]]))))
+    df = (_bdf.where(F.col("_ingest_ts") > F.lit(get_watermark(src)))
           .withColumn("_failed_rules",
               F.array_compact(F.array(
                   *[F.when(~rule_expr(r), F.lit(r["name"])) for r in cfg["quality_rules"]],

@@ -1,0 +1,63 @@
+# Database source (source_type: database) — REFERENCE TEMPLATE for Lakeflow Connect
+# CDC tables landing directly in Vulcan_MDD.bronze.<source_name> (ONE bronze standard:
+# file sources and database sources share the same bronze/silver/quarantine contract).
+#
+# What the connector (MySQL / PostgreSQL / SQL Server / Oracle pipeline) owns:
+#   connectivity + credentials (UC connection), CDC incremental sync, schema drift,
+#   and its own schedule (continuous ~ hourly, or a daily trigger).
+# What the MDD framework owns (unchanged, config-driven):
+#   silver typed projection + DQ rules + quarantine + business-key dedup + SCD MERGE,
+#   PII masking, gold marts, semantic models. The framework SKIPS file ingestion for
+#   this source (no source_path / format needed) and reads the CDC table in Stage 3.
+#
+# bronze.watermark_column = the connector's change-timestamp column; it drives the
+# silver incremental watermark (audit.silver_watermarks), exactly like _ingest_ts
+# does for Auto Loader sources. Default: _ingest_ts.
+source_name: db_customers
+source_type: database
+description: 'Reference database source: customer master synced from a relational database via Lakeflow Connect CDC into Vulcan_MDD.bronze.db_customers. Silver conformed copy with DQ and business-key MERGE.'
+columns:
+- name: customer_id
+  type: string
+  length: 10
+  comment: Primary key from the source database
+- name: customer_name
+  type: string
+  length: 100
+  comment: Customer full name
+- name: country
+  type: string
+  length: 10
+  comment: Customer country code
+- name: status
+  type: string
+  length: 10
+  comment: Active / inactive flag
+bronze:
+  target_table: Vulcan_MDD.bronze.db_customers
+  watermark_column: _commit_timestamp
+  comment: CDC landing table - written by Lakeflow Connect, not by the framework
+business_keys:
+- customer_id
+pii_columns: {}
+quality_rules:
+- name: customer_id_not_null
+  rule: not_null
+  column: customer_id
+- name: customer_name_not_null
+  rule: not_null
+  column: customer_name
+quarantine_action: route_and_log
+merge_strategy: scd1
+silver:
+  target_table: Vulcan_MDD.silver.db_customers
+  comment: Conformed customers - typed, DQ-filtered, CDC-synced
+  business_keys:
+  - customer_id
+  merge_keys:
+  - customer_id
+  table_properties:
+    delta.deletedFileRetentionDuration: interval 7 days
+    mdd.quality_layer: silver
+  cluster_by:
+  - customer_id

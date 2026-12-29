@@ -294,6 +294,18 @@ def load_configs():
             gold_rows.append((cfg["entity"], json.dumps(cfg), json.dumps(cfg.get("sources") or []),
                               json.dumps(cfg.get("grain") or []), f.path, True, datetime.datetime.now()))
             continue
+        # source_type: files (default, landing-volume Auto Loader) | database (bronze is
+        # a Lakeflow Connect CDC table the connector writes directly - framework file
+        # ingestion is skipped; silver consumes the CDC table through the standard
+        # contract). bronze.watermark_column names the connector change-timestamp column
+        # that drives silver's incremental watermark (default _ingest_ts).
+        _stype = str(cfg.get("source_type") or "files").lower()
+        if _stype not in ("files", "database"):
+            raise ValueError(f"{cfg.get('source_name')}: source_type {_stype!r} not supported (files | database)")
+        if _stype == "database":
+            _wm = str((cfg.get("bronze") or {}).get("watermark_column") or "_ingest_ts")
+            if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wm):
+                raise ValueError(f"{cfg.get('source_name')}: bronze.watermark_column {_wm!r} must be a simple column name")
         validate_transformations(cfg)
         rows.append((cfg["source_name"], json.dumps(cfg), json.dumps(cfg["business_keys"]),
                      json.dumps(cfg["pii_columns"]), json.dumps(cfg["quality_rules"]), f.path, True, datetime.datetime.now()))
