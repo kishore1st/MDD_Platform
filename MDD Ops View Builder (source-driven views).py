@@ -117,19 +117,25 @@ print("\nsource-driven views rebuild complete")
 
 # COMMAND ----------
 
+
+
 # COMMAND ----------
 
 # DBTITLE 1,v_gold_lineage — gold lineage checks (configured silver sources vs UC lineage)
--- v_gold_lineage (ops): gold lineage checks — compares the INTENDED silver sources of
--- every active gold entity (config.gold_configs.sources) against Unity Catalog's
--- OBSERVED lineage (system.access.table_lineage, silver-schema sources, last 30 days).
--- One row per (entity, configured source): events count, last lineage event, and
--- lineage_status 'ok' (observed) | 'missing' (configured but no lineage in window —
--- config drift or the mart is not being built from this source).
-CREATE OR REPLACE VIEW vulcan_mdd.ops.v_gold_lineage AS
+# v_gold_lineage (ops): gold lineage checks — compares the INTENDED silver sources of
+# every active gold entity (config.gold_configs.sources) against Unity Catalog's
+# OBSERVED lineage (system.access.table_lineage, silver-schema sources, last 30 days).
+# One row per (entity, configured source): events count, last lineage event, and
+# lineage_status 'ok' (observed) | 'missing' (configured but no lineage in window —
+# config drift or the mart is not being built from this source).
+# Catalog-parameterized like every view in this builder ({CAT} from the bundle's
+# catalog_name variable; lineage full names are lowercased, hence _cat_l).
+_cat_l = CAT.lower()
+spark.sql(f"""
+CREATE OR REPLACE VIEW {OPS}.v_gold_lineage AS
 WITH cfg AS (
   SELECT entity, src.table AS src_table, src.alias, src.`join` AS join_expr
-  FROM vulcan_mdd.config.gold_configs g
+  FROM {CAT}.config.gold_configs g
   LATERAL VIEW explode(from_json(g.sources, 'array<struct<table:string,alias:string,`join`:array<string>>>')) t AS src
 ),
 lin AS (
@@ -140,14 +146,16 @@ lin AS (
   GROUP BY 1, 2
 )
 SELECT c.entity,
-       concat('vulcan_mdd.gold.', c.entity) AS mart_table,
-       lower(concat('vulcan_mdd.', c.src_table)) AS configured_source,
+       concat('{_cat_l}.gold.', c.entity) AS mart_table,
+       lower(concat('{_cat_l}.', c.src_table)) AS configured_source,
        c.alias AS source_alias,
        concat_ws(' AND ', c.join_expr) AS join_condition,
        COALESCE(l.events_30d, 0) AS lineage_events_30d,
        l.last_lineage_event,
        CASE WHEN l.events_30d IS NULL THEN 'missing' ELSE 'ok' END AS lineage_status
 FROM cfg c
-LEFT JOIN lin l ON l.tgt = lower(concat('vulcan_mdd.gold.', c.entity))
-               AND l.src = lower(concat('vulcan_mdd.', c.src_table))
+LEFT JOIN lin l ON l.tgt = concat('{_cat_l}.gold.', lower(c.entity))
+               AND l.src = lower(concat('{_cat_l}.', c.src_table))
+""")
+print(f"  CREATED/REPLACED {OPS}.v_gold_lineage (configured sources vs UC lineage, 30d)")
 

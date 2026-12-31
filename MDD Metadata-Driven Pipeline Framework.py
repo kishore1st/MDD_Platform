@@ -38,7 +38,7 @@
 # MAGIC ```
 # MAGIC
 # MAGIC Run stages 1→5 in order. Add a new source by dropping a YAML config + a source folder and running the Config Loader job (new sources start active); no code changes needed.
-# MAGIC 
+# MAGIC
 # MAGIC **Gold:** add a new gold aggregate by dropping a gold YAML into `config_files/gold/` and running the Config Loader job — Stage 4b builds `mdd_platform.gold.<entity>` on the next pipeline run; no code changes needed. Option surface: silver `sources` with `join` conditions (optional SCD2 `as_of` point-in-time) and per-source `exclude` columns; pre-aggregation `transformations` (whitelisted expressions, typed, referenced as `alias.column`); `grain`; structured `measures` with declared types; whitelisted `derived` expressions; `pii_columns` (tags + read-time masks on gold outputs); `table_options` (`cluster_by` — defaults to the first two grain keys — plus Delta `properties`); `history`: `none`/`scd1` (current-state upsert, default) | `snapshot` (append-only per-run `<entity>__history`) | `scd2` (versioned rows `_valid_from`/`_valid_to`/`_is_current` in the table). `refresh: full`. Changed outputs rebuild the target automatically (gold is derived and rebuildable). AI readiness is enforced by the loader: table + per-column descriptions (table/column COMMENTs), `tags` (table and column TAGS), `primary_key` (NOT NULL grain + informational PRIMARY KEY) — metadata applied best-effort each run. Each run also regenerates a semantic model metric view `gold.<entity>_metrics` (dimensions = grain, measures = config aggregations, derived ratios via MEASURE(), SCD2 sources read current rows only).
 
 # COMMAND ----------
@@ -905,7 +905,7 @@ for cfg in get_active_configs():
 
 # COMMAND ----------
 
-# DBTITLE 1,Stage 4a — PII Governance (tags + masking)
+# DBTITLE 1,Stage 5 — Observability Rollup
 # PII governance (mask functions, silver masks/tags incl. SCD2 history, bronze tags) moved to the
 # "MDD Config Loader" notebook/job — triggered on file arrival in the config volume, since it only
 # needs to run when configs or table schemas change, not on every pipeline run.
@@ -1060,6 +1060,35 @@ def process_gold(cfg, run_id):
                 _aff_sql = f"SELECT DISTINCT {_kcols} FROM gold_joined_{ent} WHERE {_chg}"
                 _inc_note = f"incremental - grain keys with source _merged_ts > timestamp'{_wm}'"
             df = spark.sql(f"SELECT j.* FROM gold_joined_{ent} j JOIN ({_aff_sql}) a ON {_jcond}")
+    # schema-change guard: gold is derived and rebuildable — when the configured outputs
+    # (names AND order) no longer match the existing target, rebuild it from scratch
+    # rather than MERGE-failing on the old shape. The optional snapshot-history table
+    # follows the same rule (its snapshot rows are per-run copies, never unique data).
+    # Runs BEFORE aggregation so an incremental run that drops the target resets to the
+    # full joined view — the affected-keys filter above would otherwise under-fill the
+    # rebuilt (empty) table (cold-start semantics: full grain, watermark re-initialized).
+    tgt = f"{CAT}.gold.{ent}"
+    _want = ([str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs] +
+             [str(m['as']) for m in meas] + [str(d['as']) for d in ders])
+    _hist = str(cfg.get("history") or "none").lower()
+    if _hist == "scd2":
+        _want = _want + ["_valid_from", "_valid_to", "_is_current"]
+    _schema_rebuilt = False
+    if spark.catalog.tableExists(tgt):
+        _have = spark.sql(f"SELECT * FROM {tgt} LIMIT 0").columns
+        if _have != _want:
+            spark.sql(f"DROP TABLE {tgt}")
+            _schema_rebuilt = True
+            print(f"gold {ent}: output schema changed - target rebuilt (gold is derived/rebuildable)")
+    if _hist == "snapshot" and spark.catalog.tableExists(f"{tgt}__history"):
+        _hhave = spark.sql(f"SELECT * FROM {tgt}__history LIMIT 0").columns
+        if _hhave != _want + ["_snapshot_ts", "_run_id"]:
+            spark.sql(f"DROP TABLE {tgt}__history")
+            print(f"gold {ent}: history schema changed - history table rebuilt")
+    if _schema_rebuilt and _inc_ok:
+        df = spark.sql(f"SELECT * FROM gold_joined_{ent}")
+        _inc_note = "target schema changed - full recompute (cold-start semantics)"
+        print(f"gold {ent}: schema rebuild on an incremental entity - full grain recomputed")
     # aggregate: grain + one untyped output per measure (typing happens in the projection)
     if meas:
         agg = df.groupBy(*[F.expr(_gq(gc["col"])) for gc in grain_specs]).agg(*[
@@ -1075,26 +1104,7 @@ def process_gold(cfg, run_id):
                   .alias(str(d["as"])) for d in ders]
     updates = agg.select(*proj)
     n_read = updates.count()
-    tgt = f"{CAT}.gold.{ent}"
-    # schema-change guard: gold is derived and rebuildable — when the configured outputs
-    # (names AND order) no longer match the existing target, rebuild it from scratch
-    # rather than MERGE-failing on the old shape. The optional snapshot-history table
-    # follows the same rule (its snapshot rows are per-run copies, never unique data).
-    _want = ([str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs] +
-             [str(m['as']) for m in meas] + [str(d['as']) for d in ders])
-    _hist = str(cfg.get("history") or "none").lower()
-    if _hist == "scd2":
-        _want = _want + ["_valid_from", "_valid_to", "_is_current"]
-    if spark.catalog.tableExists(tgt):
-        _have = spark.sql(f"SELECT * FROM {tgt} LIMIT 0").columns
-        if _have != _want:
-            spark.sql(f"DROP TABLE {tgt}")
-            print(f"gold {ent}: output schema changed - target rebuilt (gold is derived/rebuildable)")
-    if _hist == "snapshot" and spark.catalog.tableExists(f"{tgt}__history"):
-        _hhave = spark.sql(f"SELECT * FROM {tgt}__history LIMIT 0").columns
-        if _hhave != _want + ["_snapshot_ts", "_run_id"]:
-            spark.sql(f"DROP TABLE {tgt}__history")
-            print(f"gold {ent}: history schema changed - history table rebuilt")
+    # (schema-change guard moved above, before aggregation — see _schema_rebuilt)
     # greenfield-safe bootstrap: schema + typed table (runs as the bundle SP in production)
     try:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CAT}.gold COMMENT 'Gold layer - config-driven aggregate marts over silver (framework Stage 4b)'")
@@ -1300,7 +1310,6 @@ for _gcfg in get_active_gold_configs():
 if _gold_ok or _gold_fail:
     print(f"gold done: {_gold_ok} ok, {_gold_fail} failed")# COMMAND ----------
 
-# DBTITLE 1,Stage 5 — Observability Rollup
 spark.sql(f"""
 WITH b AS (SELECT source_name, sum(rows_read) bronze_rows, sum(rows_rescued) rescued
            FROM {CAT}.audit.run_log WHERE layer='bronze' GROUP BY 1),
@@ -1325,11 +1334,11 @@ spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
 # MAGIC * **Schedule:** this notebook runs as the hourly task of the "MDD Pipeline Orchestration Job" — everything is `availableNow`/watermark-based so runs drain only new data.
 # MAGIC * **Config reloads preserve `active`:** the Config Loader's `load_configs()` refreshes config content but never flips the `active` flag on reload — deactivate a source via the control table (`UPDATE mdd_platform.config.pipeline_configs SET active=false WHERE source_name=...`), not by removing its YAML. Genuinely new YAMLs still start active on first load.
 # MAGIC * **Dedup tiebreak:** silver dedup orders by `_ingest_ts`, then `_file_mtime`. `current_timestamp()` is pinned per microbatch, so two versions of the same business key arriving in one Auto Loader microbatch tie on `_ingest_ts`; the newer file wins deterministically via `_file_mtime` (captured from `_metadata.file_modification_time` at bronze ingestion).
-* **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
-* **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields). Vendor trailing delimiters (every line ending with the delimiter, e.g. pipe exports) are detected per file and absorbed via a temporary `_trailing_pad` field, so such files parse clean without rescue flags.
-* **Excel sources (xlsx/xls):** `format: xlsx` in the source YAML routes to the native built-in Excel reader (DBR 17.1+; distributed, no external libraries, verified on serverless). Options: `sheet_name` (default first sheet), `data_address` (cell range, e.g. `Sheet1!A3:E50`; wins over sheet_name), `header_rows` (default 1). Excel headers must match the YAML column names: extra columns are ignored, missing ones become NULL (silver DQ catches them). Datetime cells are stringified with each column's YAML date format (identical to the CSV feed); declare `decimal(p,s)` for numeric columns so amounts stringify exactly. Excel has no corrupt-record rescue: malformed cells null out (`try_cast`) and silver DQ is the net.
-* **Mixed-format folders (JSON / XML / Parquet alongside CSV/Excel):** file dispatch is per file by extension, so ONE source folder may mix `.csv`, `.xlsx/.xls`, `.json/.jsonl/.ndjson`, `.xml`, `.parquet` files with the same columns. JSON: flat objects, keys = column names (extra keys ignored, missing NULL); `options.multiline: 'true'` for pretty-printed files; malformed records rescue into quarantine exactly like CSV. XML: flat child elements, requires `options.row_tag` (the repeating element, e.g. `row_tag: claim` for `<claims><claim>…</claim></claims>`). Parquet: typed columns stringify identically to Excel (declare `decimal(p,s)` and date formats in the YAML); single-file drops only. Unknown extensions fail loudly per file with a run_log error. The same record delivered in two formats dedups in silver (`_row_hash` + business-key MERGE).
-* **Rescued = bad record policy:** any bronze row carrying `_rescued_data` fails the SYSTEM rule `rescued_in_bronze` (visible in `audit.dq_metrics` and in quarantine `_failed_rules`) and is routed to quarantine — it is NEVER merged to silver, even when the parsed prefix fields look valid. Applies to both the auto-delimiter batch path and the Auto Loader streaming path.
+# MAGIC * **File-level audit:** `audit.run_log` is per-file grain — one row per (run, source, layer, file), with `file_name` = the bronze `_source_file`. A run covering N files writes N rows; roll up with SUM/GROUP BY. Failed runs log a single row with NULL `file_name`.
+# MAGIC * **Auto delimiter:** set `options.delimiter: 'auto'` in the source YAML (or fixed, e.g. `'|'`). Auto sniffs each NEW file's header line (`, ; | tab`) and parses with that delimiter - comma- and pipe-delimited CSVs can mix in one source folder. Previously ingested files are skipped via bronze `_source_file` provenance, so switching an existing source to `auto` never reprocesses old files. Token-count-mismatched rows land fully in `_rescued_data` (batch PERMISSIVE semantics - stricter than the streaming rescue, which keeps partially parsed fields). Vendor trailing delimiters (every line ending with the delimiter, e.g. pipe exports) are detected per file and absorbed via a temporary `_trailing_pad` field, so such files parse clean without rescue flags.
+# MAGIC * **Excel sources (xlsx/xls):** `format: xlsx` in the source YAML routes to the native built-in Excel reader (DBR 17.1+; distributed, no external libraries, verified on serverless). Options: `sheet_name` (default first sheet), `data_address` (cell range, e.g. `Sheet1!A3:E50`; wins over sheet_name), `header_rows` (default 1). Excel headers must match the YAML column names: extra columns are ignored, missing ones become NULL (silver DQ catches them). Datetime cells are stringified with each column's YAML date format (identical to the CSV feed); declare `decimal(p,s)` for numeric columns so amounts stringify exactly. Excel has no corrupt-record rescue: malformed cells null out (`try_cast`) and silver DQ is the net.
+# MAGIC * **Mixed-format folders (JSON / XML / Parquet alongside CSV/Excel):** file dispatch is per file by extension, so ONE source folder may mix `.csv`, `.xlsx/.xls`, `.json/.jsonl/.ndjson`, `.xml`, `.parquet` files with the same columns. JSON: flat objects, keys = column names (extra keys ignored, missing NULL); `options.multiline: 'true'` for pretty-printed files; malformed records rescue into quarantine exactly like CSV. XML: flat child elements, requires `options.row_tag` (the repeating element, e.g. `row_tag: claim` for `<claims><claim>…</claim></claims>`). Parquet: typed columns stringify identically to Excel (declare `decimal(p,s)` and date formats in the YAML); single-file drops only. Unknown extensions fail loudly per file with a run_log error. The same record delivered in two formats dedups in silver (`_row_hash` + business-key MERGE).
+# MAGIC * **Rescued = bad record policy:** any bronze row carrying `_rescued_data` fails the SYSTEM rule `rescued_in_bronze` (visible in `audit.dq_metrics` and in quarantine `_failed_rules`) and is routed to quarantine — it is NEVER merged to silver, even when the parsed prefix fields look valid. Applies to both the auto-delimiter batch path and the Auto Loader streaming path.
 
 # COMMAND ----------
 
