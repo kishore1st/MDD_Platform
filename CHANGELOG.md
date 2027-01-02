@@ -21,6 +21,10 @@ section below.
 - IP Readiness & Gap Register (docs/IP_Readiness_and_Gap_Register.md).
 ### Fixed
 - Repo mirror filename for the Config Loader restored (`MDD Config Loader.py`). (557a045)
+- CI pinned to Python 3.12 (matches the Databricks runtime the notebooks run
+  on; the framework/loader sources use PEP 701 nested-quote f-strings, which fail
+  `ast.parse` on 3.11). Release workflow simplified to a `scripts/release_notes.py`
+  call (no heredoc in YAML).
 
 ## v0.2.0 - 2027-01-02
 ### Added
