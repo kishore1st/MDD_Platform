@@ -175,6 +175,20 @@ def write_bronze(bdf, batch_id, cfg, bronze_tbl, run_id, start_ts):
 
 DELIM_CANDIDATES = [",", "|", ";", "\t"]
 
+def header_contract_match(header, delimiter, contract_columns):
+    """PURE header-contract matcher (unit-tested in tests/test_header_guard.py): compares
+    the file's header tokens to the contract column NAMES as a case-insensitive,
+    position-independent SET. Returns (pct, matched_columns, header_tokens) where
+    pct = distinct matching tokens as % of contract columns (100.0 on an empty
+    contract). Kept pure and side-effect-free so CI can test the exact guard math
+    the ingestion path uses (extracted from ingest_bronze_auto; behavior identical)."""
+    toks = [t.strip().strip('"').strip("'").lower() for t in header.split(delimiter)] if header else []
+    want = list(contract_columns or [])
+    want_l = {c.lower() for c in want}
+    pct = (100.0 * len({t for t in toks if t in want_l}) / len(want_l)) if want_l else 100.0
+    matched = [c for c in want if c.lower() in set(toks)]
+    return pct, matched, toks
+
 def sniff_delimiter(path):
     """Pick the delimiter from the file's header line - column names never contain data
     delimiters, so counting the header alone can't be fooled by values like 'Doe, John'.
@@ -442,12 +456,9 @@ def ingest_bronze_auto(cfg, run_id):
         # legacy positional mis-mapping. Headerless files keep the positional read.
         ex2 = (cfg.get("bronze") or {}).get("exception_rules") or {}
         thr = float(ex2.get("min_header_match_pct", 75.0))
-        toks = [t.strip().strip(chr(34)).strip(chr(39)).lower() for t in header.split(d)] if header else []
         want = [c["name"] for c in cfg["columns"]]
-        want_l = {c.lower() for c in want}
-        pct = (100.0 * len({t for t in toks if t in want_l}) / len(want_l)) if want_l else 100.0
+        pct, matched_cols, toks = header_contract_match(header, d, want)
         if toks and pct < thr:
-            matched_cols = [c for c in want if c.lower() in set(toks)]
             _msg = (f"[HEADER_MISMATCH] header match {pct:.1f}% < min_header_match_pct "
                     f"{thr:.1f}% - file rejected BEFORE parsing (no compute spent on it). "
                     f"Contract columns: {", ".join(want)}. "

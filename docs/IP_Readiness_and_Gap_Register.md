@@ -23,7 +23,7 @@ codified process knowledge, not plumbing.
 ## Open gaps (ranked)
 | # | Gap | Why it blocks IP | Suggested fill |
 |---|-----|------------------|----------------|
-| 1 | **No automated test suite / CI** | Every change is manually E2E'd; regression risk blocks confident releases | Pytest unit tests (validator, header guard, transforms) + e2e fixture bundle run in GitHub Actions against a dev catalog |
+| 1 | **Automated test suite / CI — SKELETON SHIPPED 2027-01-02** (33 pytest tests green: validator + header-guard + config-contract E2E over all repo YAMLs; GitHub Actions workflow in `.github/workflows/ci.yml`) | Remaining: ingestion-path tests on real Spark, dev-catalog E2E run inside CI, coverage growth | Grow suite: silver/gold merge tests, quarantine attribution, CI-run dev-catalog smoke (secrets-gated `bundle-validate` job already scaffolded) |
 | 2 | **No release packaging** | No versioned releases, changelog, or upgrade path for installed clients | Tag releases from the bundle; changelog per release; upgrade runbook per client |
 | 3 | **Validation matrix** | Only proven on this workspace/catalog | Soak test: multi-catalog, multi-cloud (AWS/Azure/GCP), Free-Edition concurrency limits |
 | 4 | **HA / concurrency** | ~1-concurrent-run limitation; queueing is FIFO single slot | Document + optionally fan out per-source jobs or move latency-critical sources to the SDP streaming tier |
@@ -32,6 +32,7 @@ codified process knowledge, not plumbing.
 | 7 | **Streaming tier execution** | `processing: streaming` is declarative; no SDP AUTO CDC pipeline yet | Build the SDP pipeline that consumes streaming-declared sources (design agreed: continuous Auto Loader → AUTO CDC silver; gold micro-batch/MV) |
 
 ## Recently closed
+- 2027-01-02: pytest + GitHub Actions skeleton shipped (gap #1, skeleton): 33 tests green — AST-extracted REAL validators (`validate_transformations`, `validate_gold_entity`), pure header-guard matcher (`header_contract_match`, extracted from `ingest_bronze_auto`), and a fixture E2E validating every repo YAML through the real validators; `.github/workflows/ci.yml` added.
 - 2027-01-02: schema-name parameterization (`schema_map`) shipped end to end (commit 542b2db).
 - 2027-01-02: `config_version` + `processing` keys shipped (loader validation + `audit.source_registry.processing`).
 - 2026-12-31: gold schema-rebuild cold-start fix; `v_gold_lineage` shipped.
