@@ -325,6 +325,15 @@ def load_configs():
             _wm = str((cfg.get("bronze") or {}).get("watermark_column") or "_ingest_ts")
             if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wm):
                 raise ValueError(f"{cfg.get('source_name')}: bronze.watermark_column {_wm!r} must be a simple column name")
+        # Latency tier: batch (default, hourly orchestration) | streaming (SDP AUTO CDC tier).
+        # Declarative intent today — both tiers process through the same silver contract until
+        # the streaming pipeline is provisioned; the registry records the declared tier.
+        _proc = str(cfg.get("processing") or "batch").lower()
+        if _proc not in ("batch", "streaming"):
+            raise ValueError(f"{cfg.get('source_name')}: processing {_proc!r} not supported (batch | streaming)")
+        _cver = cfg.get("config_version")
+        if _cver is not None and str(_cver) != "1":
+            raise ValueError(f"{cfg.get('source_name')}: config_version {_cver!r} not supported (this loader speaks version 1)")
         validate_transformations(cfg)
         rows.append((cfg["source_name"], json.dumps(cfg), json.dumps(cfg["business_keys"]),
                      json.dumps(cfg["pii_columns"]), json.dumps(cfg["quality_rules"]), f.path, True, datetime.datetime.now()))
@@ -360,14 +369,22 @@ def load_configs():
       bronze_target STRING, silver_target STRING, quarantine_target STRING,
       watermark_column STRING COMMENT 'Incremental watermark column: _ingest_ts (files) or the CDC change timestamp (database)',
       business_keys STRING, active BOOLEAN, updated_ts TIMESTAMP)""")
+    try:  # existing deployments: add the declared latency tier (idempotent; no IF NOT EXISTS support)
+        _have = {r.col_name for r in spark.sql(f"DESCRIBE TABLE {S_AUDIT}.source_registry").collect()}
+        if "processing" not in _have:
+            spark.sql(f"ALTER TABLE {S_AUDIT}.source_registry ADD COLUMN processing "
+                      f"STRING COMMENT 'Declared latency tier: batch (hourly orchestration) | streaming (SDP AUTO CDC tier)'")
+    except Exception:
+        pass
     _regs = [(c["source_name"], str(c.get("source_type") or "files").lower(),
               bronze_target(c), silver_target(c), quarantine_target(c),
               str((c.get("bronze") or {}).get("watermark_column") or "_ingest_ts"),
+              str(c.get("processing") or "batch").lower(),
               json.dumps(c.get("business_keys") or []), bool(r["active"]), datetime.datetime.now())
              for r in spark.sql(f"SELECT config, active FROM {S_CONFIG}.pipeline_configs").collect()
              for c in [json.loads(r["config"])]]
     _rd = spark.createDataFrame(_regs,
-        "source_name string, source_type string, bronze_target string, silver_target string, quarantine_target string, watermark_column string, business_keys string, active boolean, updated_ts timestamp")
+        "source_name string, source_type string, bronze_target string, silver_target string, quarantine_target string, watermark_column string, processing string, business_keys string, active boolean, updated_ts timestamp")
     _rd.createOrReplaceTempView("registry_updates")
     spark.sql(f"""MERGE INTO {S_AUDIT}.source_registry t USING registry_updates s
       ON t.source_name = s.source_name

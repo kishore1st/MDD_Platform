@@ -1,4 +1,6 @@
 source_name: departments
+config_version: 1
+processing: batch   # latency tier: batch (hourly orchestration) | streaming (SDP AUTO CDC tier)
 source_path: /Volumes/Vulcan_MDD/landing/source_files/departments
 format: csv
 options:

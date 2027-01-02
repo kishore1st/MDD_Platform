@@ -14,6 +14,8 @@
 # silver incremental watermark (audit.silver_watermarks), exactly like _ingest_ts
 # does for Auto Loader sources. Default: _ingest_ts.
 source_name: db_customers
+config_version: 1
+processing: batch   # latency tier: batch (hourly orchestration) | streaming (SDP AUTO CDC tier)
 source_type: database
 description: 'Reference database source: customer master synced from a relational database via Lakeflow Connect CDC into Vulcan_MDD.bronze.db_customers. Silver conformed copy with DQ and business-key MERGE.'
 columns:
