@@ -22,16 +22,35 @@ from pyspark.sql import functions as F
 # (default mdd_platform keeps interactive runs in the source workspace working).
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or "mdd_platform"
-CFG_VOL = f"/Volumes/{CAT}/config/config_files"
+
+# Schema map - conventional layer schema names, overridable per deployment without code
+# edits: pass widget `schema_map` (JSON, e.g. {"silver": "s_silver", "audit": "audit2"})
+# from bundle/job params. Defaults preserve the original layout. run_log `layer` values,
+# YAML section keys (bronze:/silver:) and dropdown/plan labels stay semantic and are
+# intentionally untouched by this map (physical data-layer SCHEMA names only).
+import json as _sj
+try:
+    dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON")
+except Exception:
+    pass
+SCHEMAS = {"bronze": "bronze", "silver": "silver", "gold": "gold", "audit": "audit",
+           "config": "config", "quarantine": "quarantine", "ops": "ops", "landing": "landing"}
+try:
+    SCHEMAS.update({k: str(v).strip() for k, v in (_sj.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()})
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+S_BRONZE, S_SILVER, S_GOLD = f"{CAT}.{SCHEMAS['bronze']}", f"{CAT}.{SCHEMAS['silver']}", f"{CAT}.{SCHEMAS['gold']}"
+S_AUDIT, S_CONFIG, S_QUAR, S_OPS = f"{CAT}.{SCHEMAS['audit']}", f"{CAT}.{SCHEMAS['config']}", f"{CAT}.{SCHEMAS['quarantine']}", f"{CAT}.{SCHEMAS['ops']}"
+CFG_VOL = f"/Volumes/{CAT}/{SCHEMAS['config']}/config_files"
 
 def _local(p): return p.replace("dbfs:", "").replace("file:", "")
 def _q(s): return "'" + str(s).replace("'", "''") + "'"
 
 def ensure_framework_tables():
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.pipeline_configs (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_CONFIG}.pipeline_configs (
       source_name STRING, config STRING, business_keys STRING, pii_columns STRING,
       quality_rules STRING, file_path STRING, active BOOLEAN, last_loaded_ts TIMESTAMP)""")
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.gold_configs (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_CONFIG}.gold_configs (
       entity STRING, config STRING, sources STRING, grain STRING,
       file_path STRING, active BOOLEAN, last_loaded_ts TIMESTAMP)""")
 
@@ -313,7 +332,7 @@ def load_configs():
         df = spark.createDataFrame(rows,
             "source_name string, config string, business_keys string, pii_columns string, quality_rules string, file_path string, active boolean, last_loaded_ts timestamp")
         df.createOrReplaceTempView("cfg_updates")
-        spark.sql(f"""MERGE INTO {CAT}.config.pipeline_configs t USING cfg_updates s
+        spark.sql(f"""MERGE INTO {S_CONFIG}.pipeline_configs t USING cfg_updates s
             ON t.source_name = s.source_name
             WHEN MATCHED THEN UPDATE SET t.config = s.config, t.business_keys = s.business_keys,
               t.pii_columns = s.pii_columns, t.quality_rules = s.quality_rules,
@@ -323,7 +342,7 @@ def load_configs():
         gdf = spark.createDataFrame(gold_rows,
             "entity string, config string, sources string, grain string, file_path string, active boolean, last_loaded_ts timestamp")
         gdf.createOrReplaceTempView("gold_updates")
-        spark.sql(f"""MERGE INTO {CAT}.config.gold_configs t USING gold_updates s
+        spark.sql(f"""MERGE INTO {S_CONFIG}.gold_configs t USING gold_updates s
             ON t.entity = s.entity
             WHEN MATCHED THEN UPDATE SET t.config = s.config, t.sources = s.sources,
               t.grain = s.grain, t.file_path = s.file_path, t.last_loaded_ts = s.last_loaded_ts
@@ -335,7 +354,7 @@ def load_configs():
     # Connect CDC tables the connector writes directly into bronze). Built from the
     # control table AFTER the MERGE so active flags are current; one row per source,
     # refreshed on every config load (the orchestration runs this loader hourly).
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.source_registry (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.source_registry (
       source_name STRING COMMENT 'Source name (bronze/silver table stem)',
       source_type STRING COMMENT 'files = landing-volume Auto Loader | database = Lakeflow Connect CDC table',
       bronze_target STRING, silver_target STRING, quarantine_target STRING,
@@ -345,12 +364,12 @@ def load_configs():
               bronze_target(c), silver_target(c), quarantine_target(c),
               str((c.get("bronze") or {}).get("watermark_column") or "_ingest_ts"),
               json.dumps(c.get("business_keys") or []), bool(r["active"]), datetime.datetime.now())
-             for r in spark.sql(f"SELECT config, active FROM {CAT}.config.pipeline_configs").collect()
+             for r in spark.sql(f"SELECT config, active FROM {S_CONFIG}.pipeline_configs").collect()
              for c in [json.loads(r["config"])]]
     _rd = spark.createDataFrame(_regs,
         "source_name string, source_type string, bronze_target string, silver_target string, quarantine_target string, watermark_column string, business_keys string, active boolean, updated_ts timestamp")
     _rd.createOrReplaceTempView("registry_updates")
-    spark.sql(f"""MERGE INTO {CAT}.audit.source_registry t USING registry_updates s
+    spark.sql(f"""MERGE INTO {S_AUDIT}.source_registry t USING registry_updates s
       ON t.source_name = s.source_name
       WHEN MATCHED THEN UPDATE SET *
       WHEN NOT MATCHED THEN INSERT *""")
@@ -358,19 +377,19 @@ def load_configs():
 
 def get_active_configs():
     return [json.loads(r["config"]) for r in spark.sql(
-        f"SELECT config FROM {CAT}.config.pipeline_configs WHERE active=true ORDER BY source_name").collect()]
+        f"SELECT config FROM {S_CONFIG}.pipeline_configs WHERE active=true ORDER BY source_name").collect()]
 
 def bronze_target(cfg):
     b = cfg.get("bronze") or {}
-    return b.get("target_table", f"{CAT}.bronze.{cfg['source_name']}")
+    return b.get("target_table", f"{S_BRONZE}.{cfg['source_name']}")
 
 def silver_target(cfg):
     s = cfg.get("silver") or {}
-    return s.get("target_table", f"{CAT}.silver.{cfg['source_name']}")
+    return s.get("target_table", f"{S_SILVER}.{cfg['source_name']}")
 
 def quarantine_target(cfg):
     q = cfg.get("quarantine") or {}
-    return q.get("target_table", f"{CAT}.quarantine.{cfg['source_name']}")
+    return q.get("target_table", f"{S_QUAR}.{cfg['source_name']}")
 
 # Masking functions live in mdd_platform.config; extend MASK_FN mapping as needed.
 # Governed tag policy on 'pii' key allows only: email, ssn, password, Account, phone.
@@ -379,20 +398,20 @@ MASK_FN = {"email": "mask_email", "phone": "mask_phone", "name": "mask_name",
            "unique_identifier": "mask_full", "date_of_birth": "mask_dob"}
 GOVERNED_PII_ALLOWED = {"email", "phone"}
 
-spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_email(v STRING)
+spark.sql(f"""CREATE OR REPLACE FUNCTION {S_CONFIG}.mask_email(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL
     ELSE CONCAT(LEFT(SPLIT_PART(v,'@',1),2),'***@',SPLIT_PART(v,'@',2)) END""")
-spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_phone(v STRING)
+spark.sql(f"""CREATE OR REPLACE FUNCTION {S_CONFIG}.mask_phone(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL
     ELSE CONCAT('***-***-', RIGHT(regexp_replace(v,'[^0-9]',''), 4)) END""")
-spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_name(v STRING)
+spark.sql(f"""CREATE OR REPLACE FUNCTION {S_CONFIG}.mask_name(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL ELSE CONCAT(LEFT(v,1),'***') END""")
-spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_full(v STRING)
+spark.sql(f"""CREATE OR REPLACE FUNCTION {S_CONFIG}.mask_full(v STRING)
   RETURNS STRING RETURN CASE WHEN v IS NULL THEN NULL ELSE '***MASKED***' END""")
 
 # Date-of-birth masking: returns a fixed sentinel date so the function is type-safe
 # for DATE columns (string-returning masks cannot be applied to a DATE column).
-spark.sql(f"""CREATE OR REPLACE FUNCTION {CAT}.config.mask_dob(v DATE)
+spark.sql(f"""CREATE OR REPLACE FUNCTION {S_CONFIG}.mask_dob(v DATE)
   RETURNS DATE RETURN CASE WHEN v IS NULL THEN NULL ELSE DATE '1900-01-01' END""")
 
 def silver_pii_targets(cfg):
@@ -409,7 +428,7 @@ def silver_pii_targets(cfg):
 
 ensure_framework_tables()
 load_configs()
-n = spark.sql(f"SELECT count(*) FROM {CAT}.config.pipeline_configs WHERE active").collect()[0][0]
+n = spark.sql(f"SELECT count(*) FROM {S_CONFIG}.pipeline_configs WHERE active").collect()[0][0]
 print(f"configs loaded: {n} active sources")
 
 def _table_exists(t):
@@ -438,7 +457,7 @@ for cfg in get_active_configs():
                     + ([] if col in t_cols else [quarantine_target(cfg)])):
             if _has_column(tgt, col):
                 spark.sql(f"""ALTER TABLE {tgt} ALTER COLUMN `{col}` SET TAGS ({', '.join(tags)})""")
-                spark.sql(f"""ALTER TABLE {tgt} ALTER COLUMN `{col}` SET MASK {CAT}.config.{MASK_FN[ptype]}""")
+                spark.sql(f"""ALTER TABLE {tgt} ALTER COLUMN `{col}` SET MASK {S_CONFIG}.{MASK_FN[ptype]}""")
             else:
                 deferred.append(f"{src}: {tgt}.{col}")
         # Bronze keeps raw values (pipeline reads bronze to build silver) — PII is governed by tags.
@@ -462,8 +481,8 @@ if deferred:
 # --- Gold PII: tags (+ read-time masks where the column type allows) on gold outputs ---
 _gdeferred = []
 for gcfg in [json.loads(r["config"]) for r in spark.sql(
-        f"SELECT config FROM {CAT}.config.gold_configs WHERE active ORDER BY entity").collect()]:
-    _gent, _gtgt = gcfg["entity"], f"{CAT}.gold.{gcfg['entity']}"
+        f"SELECT config FROM {S_CONFIG}.gold_configs WHERE active ORDER BY entity").collect()]:
+    _gent, _gtgt = gcfg["entity"], f"{S_GOLD}.{gcfg['entity']}"
     for col, ptype in (gcfg.get("pii_columns") or {}).items():
         if _has_column(_gtgt, col):
             _gtags = [f"'pii_type'='{ptype}'", "'sensitivity'='high'"]
@@ -474,7 +493,7 @@ for gcfg in [json.loads(r["config"]) for r in spark.sql(
             except Exception as _ge:
                 print(f"gold {_gent}: tag {col} failed - {str(_ge)[:150]}")
             try:
-                spark.sql(f"""ALTER TABLE {_gtgt} ALTER COLUMN `{col}` SET MASK {CAT}.config.{MASK_FN[ptype]}""")
+                spark.sql(f"""ALTER TABLE {_gtgt} ALTER COLUMN `{col}` SET MASK {S_CONFIG}.{MASK_FN[ptype]}""")
             except Exception as _ge:
                 print(f"gold {_gent}: mask on {col} skipped (column type or permission) - {str(_ge)[:120]}; column tags still govern access")
         else:

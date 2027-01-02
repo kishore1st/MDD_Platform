@@ -26,6 +26,7 @@ resources:
             notebook_path: "../MDD Config Loader.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
         - task_key: run_mdd_framework
           depends_on:
             - task_key: sync_configs
@@ -33,6 +34,7 @@ resources:
             notebook_path: "../MDD Metadata-Driven Pipeline Framework.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
 
     mdd_config_loader:
       name: MDD Config Loader Job
@@ -45,6 +47,7 @@ resources:
             notebook_path: "../MDD Config Loader.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
       # NOTE: no schedule needed — the orchestration job runs this loader as its sync_configs
       # task before every framework run, so YAMLs dropped into the config volume are picked
       # up automatically on the next hourly run.
@@ -60,6 +63,7 @@ resources:
             notebook_path: "../MDD On-Demand Runbook.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
               source_name: ""
               mode: dry
               restore_layers: silver
@@ -77,6 +81,7 @@ resources:
             notebook_path: "../MDD Schema Evolution Runbook.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
       # Manual Run Now job — set the runbook's widgets (source_name, action, ...) in the
       # Run Now dialog. All actions are dry_run/confirm gated and idempotent.
 
@@ -95,6 +100,7 @@ resources:
             notebook_path: "../MDD Platform Maintenance (OPTIMIZE + VACUUM).py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
 
     mdd_ops_views_refresh:
       name: MDD Ops Views Refresh Job
@@ -111,6 +117,7 @@ resources:
             notebook_path: "../MDD Ops View Builder (v_storage_footprint).py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
         - task_key: build_v_file_lifecycle_cost
           depends_on:
             - task_key: build_v_storage_footprint
@@ -118,6 +125,7 @@ resources:
             notebook_path: "../MDD Ops View Builder (v_file_lifecycle_cost).py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
         - task_key: build_source_driven_views
           # v_freshness_sla / v_late_arrivals / v_quarantine_detail / v_rescued_data —
           # generated from THIS catalog's active sources (never from captured DDLs).
@@ -125,6 +133,7 @@ resources:
             notebook_path: "../MDD Ops View Builder (source-driven views).py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
 
     # ---------- Deployment utility jobs (new) ----------
 
@@ -139,6 +148,7 @@ resources:
             notebook_path: "../MDD Target Setup.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
       # Creates the ${var.catalog_name} catalog (schemas + volumes), loads the reference YAML
       # config (with the catalog substituted into the YAML), bootstraps the control table, runs
       # the framework once to create all tables, then applies the captured GENERIC ops views /
@@ -156,6 +166,7 @@ resources:
             notebook_path: "../MDD Target Cleanup.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
               mode: ${var.cleanup_mode}
               confirm: ${var.cleanup_confirm}
       # mode: dry | soft | full — see the notebook documentation cell. Defaults are safe
@@ -173,6 +184,7 @@ resources:
             notebook_path: "../MDD Target Smoke Test.py"
             base_parameters:
               catalog_name: ${var.catalog_name}
+              schema_map: ${var.schema_map}
               samples: ${var.smoke_samples}
       # samples: "off" (default; clean deploy) = infra-only verification with ZERO sources;
       # "on" = copy bundle landing samples, run the pipeline, execute the full 13-check suite.

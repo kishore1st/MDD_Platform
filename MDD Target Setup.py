@@ -24,14 +24,24 @@
 # to mdd_platform for interactive runs in the source workspace.
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog to create/populate")
 CAT = dbutils.widgets.get("catalog_name").strip()
-SCHEMAS = ["audit", "bronze", "config", "landing", "quarantine", "silver", "ops"]
+# Schema-name overrides — same contract as the framework/loader `schema_map` widget and
+# the bundle's schema_map variable: JSON layer->name; unlisted layers keep defaults.
+# TSCHEMAS (not SCHEMAS — that name stays a plain list for the grant/creation loops).
+dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON (layer->name)")
+try:
+    _sm = {k: str(v).strip() for k, v in (json.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()}
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+    _sm = {}
+TSCHEMAS = {s: _sm.get(s, s) for s in ["audit", "bronze", "config", "landing", "quarantine", "silver", "ops"]}
+SCHEMAS = list(TSCHEMAS.values())
 VOLUMES = [("config", "config_files"), ("config", "checkpoints"), ("landing", "source_files")]
 
 spark.sql(f"CREATE CATALOG IF NOT EXISTS {CAT}")
 for s in SCHEMAS:
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CAT}.{s}")
 for sch, vol in VOLUMES:
-    spark.sql(f"CREATE VOLUME IF NOT EXISTS {CAT}.{sch}.{vol}")
+    spark.sql(f"CREATE VOLUME IF NOT EXISTS {CAT}.{TSCHEMAS[sch]}.{vol}")
 
 # Make the catalog VISIBLE and FULLY USABLE by workspace users (user request: everyone
 # can upload files/configs into the volumes and create tables). On GitHub Actions deploys
@@ -58,17 +68,11 @@ if PRINCIPAL:
         spark.sql(f"GRANT MODIFY ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
         spark.sql(f"GRANT CREATE TABLE ON SCHEMA {CAT}.{s} TO {PRINCIPAL}")
     for sch, vol in VOLUMES:
-        spark.sql(f"GRANT READ VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
-        spark.sql(f"GRANT WRITE VOLUME ON VOLUME {CAT}.{sch}.{vol} TO {PRINCIPAL}")
-    # MANAGE on the catalog lets users manage privileges on the catalog and everything
-    # inside it (schemas/tables/views/volumes) from the Permissions tab or SQL — future
-    # grant changes need no admin and no redeploy.
-    spark.sql(f"GRANT MANAGE ON CATALOG {CAT} TO {PRINCIPAL}")
+        spark.sql(f"GRANT READ VOLUME ON VOLUME {CAT}.{TSCHEMAS[sch]}.{vol} TO {PRINCIPAL}")
+        spark.sql(f"GRANT WRITE VOLUME ON VOLUME {CAT}.{TSCHEMAS[sch]}.{vol} TO {PRINCIPAL}")
     print(f"FULL catalog grants applied to {PRINCIPAL}: USE SCHEMA + SELECT + MODIFY + "
           f"CREATE TABLE on all {len(SCHEMAS)} schemas, READ + WRITE VOLUME on all "
-          f"{len(VOLUMES)} volumes, plus MANAGE on the catalog (self-service grant "
-          f"management) — users can browse, upload files/configs, create tables, and "
-          f"manage future grants themselves")
+          f"{len(VOLUMES)} volumes — users can browse, upload files/configs, and create tables")
 else:
     print("WARN: could not grant to 'account users' or 'users' — have an admin grant "
           f"USE CATALOG on {CAT}, USE SCHEMA/SELECT/MODIFY/CREATE TABLE on its schemas, "
@@ -77,9 +81,9 @@ else:
 print("Catalog skeleton ready:")
 for r in spark.sql(f"SHOW SCHEMAS IN {CAT}").collect():
     print("  schema:", r[0])
-for r in spark.sql(f"SHOW VOLUMES IN {CAT}.config").collect():
+for r in spark.sql(f"SHOW VOLUMES IN {CAT}.{TSCHEMAS['config']}").collect():
     print("  volume:", r[0])
-for r in spark.sql(f"SHOW VOLUMES IN {CAT}.landing").collect():
+for r in spark.sql(f"SHOW VOLUMES IN {CAT}.{TSCHEMAS['landing']}").collect():
     print("  volume:", r[0])
 
 # COMMAND ----------
@@ -189,16 +193,16 @@ def run_notebook_inline(nb_path, timeout_seconds, params):
     print(f"[inline] finished {nb_path}")
 
 def _inline_config_loader():
-    run_notebook_inline(f"{NB_ROOT}/MDD Config Loader", 1800, {"catalog_name": CAT})
+    run_notebook_inline(f"{NB_ROOT}/MDD Config Loader", 1800, {"catalog_name": CAT, "schema_map": dbutils.widgets.get("schema_map")})
 
 def _inline_orchestration():
-    run_notebook_inline(f"{NB_ROOT}/MDD Metadata-Driven Pipeline Framework", 1800, {"catalog_name": CAT})
+    run_notebook_inline(f"{NB_ROOT}/MDD Metadata-Driven Pipeline Framework", 1800, {"catalog_name": CAT, "schema_map": dbutils.widgets.get("schema_map")})
 
 def _inline_ops_views_refresh():
     for nb in ("MDD Ops View Builder (v_storage_footprint)",
                "MDD Ops View Builder (v_file_lifecycle_cost)",
                "MDD Ops View Builder (source-driven views)"):
-        run_notebook_inline(f"{NB_ROOT}/{nb}", 900, {"catalog_name": CAT})
+        run_notebook_inline(f"{NB_ROOT}/{nb}", 900, {"catalog_name": CAT, "schema_map": dbutils.widgets.get("schema_map")})
 
 INLINE_FALLBACK = {
     "MDD Config Loader Job": _inline_config_loader,
@@ -354,7 +358,13 @@ def substitute(sql_text):
     for old in OLD_JOB_IDS:
         sql_text = sql_text.replace(old, target_job_id)
     sql_text = sql_text.replace(_SRC_CAT, CAT)
-    return sql_text.replace(_VNAME_PAT, f"CREATE VIEW {CAT}.ops.")
+    # schema-name overrides: rewrite <CAT>.<default-schema>. table refs AND
+    # /Volumes/<CAT>/<schema>/ paths after the catalog substitution
+    for _sch, _new in TSCHEMAS.items():
+        if _new != _sch:
+            sql_text = sql_text.replace(f"{CAT}.{_sch}.", f"{CAT}.{_new}.")
+            sql_text = sql_text.replace(f"/Volumes/{CAT}/{_sch}/", f"/Volumes/{CAT}/{_new}/")
+    return sql_text.replace(_VNAME_PAT, f"CREATE VIEW {CAT}.{TSCHEMAS['ops']}.")
 
 capture = json.loads(ws_read_text(f"{BUNDLE_WS}/bundle_assets/ops_views_capture.json"))
 print(f"Capture file loaded: {len(capture.get('views', {}))} views")
@@ -392,7 +402,7 @@ if pending:
 
 # Generate ALL source-driven ops views from this catalog's active sources (builders).
 run_step("MDD Ops Views Refresh Job", timeout_minutes=20)
-n_ops = spark.sql(f"SELECT count(*) FROM {CAT}.information_schema.tables WHERE table_schema = 'ops'").first()[0]
+n_ops = spark.sql(f"SELECT count(*) FROM {CAT}.information_schema.tables WHERE table_schema = '{TSCHEMAS['ops']}'").first()[0]
 print(f"ops schema now holds {n_ops} views/tables")
 
 # COMMAND ----------
@@ -407,8 +417,8 @@ print(f"Metric view YAMLs found: {[p.split('/')[-1] for p in mv_files]}")
 for path in mv_files:
     name = path.split("/")[-1].replace(".yaml", "")
     yaml_text = substitute(ws_read_text(path))  # repoint job ids + catalog inside the metric YAML
-    spark.sql(f"CREATE OR REPLACE VIEW {CAT}.ops.{name} WITH METRICS LANGUAGE YAML AS\n$$\n{yaml_text}\n$$")
-    print(f"  created metric view: {CAT}.ops.{name}")
+    spark.sql(f"CREATE OR REPLACE VIEW {CAT}.{TSCHEMAS['ops']}.{name} WITH METRICS LANGUAGE YAML AS\n$$\n{yaml_text}\n$$")
+    print(f"  created metric view: {CAT}.{TSCHEMAS['ops']}.{name}")
 
 # Patch EVERY deployed MDD notebook (and the Ops Dashboard source file) so source-workspace
 # references — orchestration job ids AND the source catalog (mdd_platform) — point at THIS

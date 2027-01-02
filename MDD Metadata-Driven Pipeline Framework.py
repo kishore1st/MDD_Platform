@@ -53,7 +53,26 @@ from pyspark.sql.window import Window
 # (default mdd_platform keeps interactive runs in the source workspace working).
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or "mdd_platform"
-CKPT_VOL = f"/Volumes/{CAT}/config/checkpoints"
+
+# Schema map - conventional layer schema names, overridable per deployment without code
+# edits: pass widget `schema_map` (JSON, e.g. {"silver": "s_silver", "audit": "audit2"})
+# from bundle/job params. Defaults preserve the original layout. run_log `layer` values,
+# YAML section keys (bronze:/silver:) and dropdown/plan labels stay semantic and are
+# intentionally untouched by this map (physical data-layer SCHEMA names only).
+import json as _sj
+try:
+    dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON")
+except Exception:
+    pass
+SCHEMAS = {"bronze": "bronze", "silver": "silver", "gold": "gold", "audit": "audit",
+           "config": "config", "quarantine": "quarantine", "ops": "ops", "landing": "landing"}
+try:
+    SCHEMAS.update({k: str(v).strip() for k, v in (_sj.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()})
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+S_BRONZE, S_SILVER, S_GOLD = f"{CAT}.{SCHEMAS['bronze']}", f"{CAT}.{SCHEMAS['silver']}", f"{CAT}.{SCHEMAS['gold']}"
+S_AUDIT, S_CONFIG, S_QUAR, S_OPS = f"{CAT}.{SCHEMAS['audit']}", f"{CAT}.{SCHEMAS['config']}", f"{CAT}.{SCHEMAS['quarantine']}", f"{CAT}.{SCHEMAS['ops']}"
+CKPT_VOL = f"/Volumes/{CAT}/{SCHEMAS['config']}/checkpoints"
 
 # Optional single-source mode (used by the on-demand runbook; empty = all active sources)
 dbutils.widgets.text("source_name", "", "Process only this source (optional)")
@@ -66,16 +85,16 @@ dbutils.widgets.text("backfill_transforms", "", "true = backfill transformations
 BACKFILL_TRANSFORMS = dbutils.widgets.get("backfill_transforms").strip().lower() in ("true", "yes", "1", "all")
 
 def ensure_framework_tables():
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.config.pipeline_configs (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_CONFIG}.pipeline_configs (
       source_name STRING, config STRING, business_keys STRING, pii_columns STRING,
       quality_rules STRING, file_path STRING, active BOOLEAN, last_loaded_ts TIMESTAMP)""")
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.run_log (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.run_log (
       run_id STRING, source_name STRING, layer STRING, status STRING, rows_read BIGINT,
       rows_written BIGINT, rows_rescued BIGINT, rows_quarantined BIGINT, rows_merged BIGINT,
       error_message STRING, start_ts TIMESTAMP, end_ts TIMESTAMP, file_name STRING)""")
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.silver_watermarks (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.silver_watermarks (
       source_name STRING, last_processed_ingest_ts TIMESTAMP)""")
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.dq_metrics (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.dq_metrics (
       run_id STRING, source_name STRING, rule_name STRING, passed_rows BIGINT, failed_rows BIGINT, run_ts TIMESTAMP)""")
 
 # NOTE: YAML loading lives in the "MDD Config Loader" notebook/job (which also owns PII
@@ -85,15 +104,15 @@ def ensure_framework_tables():
 
 def get_active_configs():
     cfgs = [json.loads(r["config"]) for r in spark.sql(
-        f"SELECT config FROM {CAT}.config.pipeline_configs WHERE active=true ORDER BY source_name").collect()]
+        f"SELECT config FROM {S_CONFIG}.pipeline_configs WHERE active=true ORDER BY source_name").collect()]
     if SOURCE_PARAM:
         cfgs = [c for c in cfgs if c["source_name"] == SOURCE_PARAM]
         if not cfgs:
-            raise ValueError(f"source_name '{SOURCE_PARAM}' not found or inactive in {CAT}.config.pipeline_configs")
+            raise ValueError(f"source_name '{SOURCE_PARAM}' not found or inactive in {S_CONFIG}.pipeline_configs")
     return cfgs
 
 ensure_framework_tables()  # idempotent CREATE IF NOT EXISTS — bootstraps framework tables on a fresh environment
-print("active sources:", spark.sql(f"SELECT count(*) FROM {CAT}.config.pipeline_configs WHERE active").collect()[0][0],
+print("active sources:", spark.sql(f"SELECT count(*) FROM {S_CONFIG}.pipeline_configs WHERE active").collect()[0][0],
       "| source filter:", SOURCE_PARAM or "none (all)")
 
 # COMMAND ----------
@@ -103,7 +122,7 @@ def _q(s): return "'" + str(s).replace("'", "''") + "'"
 
 def bronze_target(cfg):
     b = cfg.get("bronze") or {}
-    return b.get("target_table", f"{CAT}.bronze.{cfg['source_name']}")
+    return b.get("target_table", f"{S_BRONZE}.{cfg['source_name']}")
 
 def create_bronze_table(cfg, bronze_tbl):
     b = cfg.get("bronze") or {}
@@ -148,7 +167,7 @@ def write_bronze(bdf, batch_id, cfg, bronze_tbl, run_id, start_ts):
             warn = f"rescued {pct:.1f}% exceeds max_rescued_pct {ex['max_rescued_pct']}%"
     # per-file grain: one run_log row per source file processed in this batch (file_name)
     for a in file_aggs:
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
           (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
            rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
           VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'success', {a['n']}, {a['n']},
@@ -434,7 +453,7 @@ def ingest_bronze_auto(cfg, run_id):
                     f"Contract columns: {", ".join(want)}. "
                     f"Matched: {", ".join(matched_cols) if matched_cols else "(none)"}. "
                     f"File header: {header[:400]}. Remove the file or fix its header.")
-            spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+            spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
               (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
                rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
               VALUES ('{run_id}', '{cfg["source_name"]}', 'bronze', 'failed', NULL, NULL, NULL,
@@ -443,11 +462,11 @@ def ingest_bronze_auto(cfg, run_id):
             # the enriched run_log row above already carries every fact, so a DDL or
             # permission failure here must never break ingestion.
             try:
-                spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.header_mismatches (
+                spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.header_mismatches (
                     run_id STRING, source_name STRING, file_name STRING, file_header STRING,
                     matched_columns STRING, contract_columns STRING, match_pct DOUBLE,
                     threshold_pct DOUBLE, rejected_ts TIMESTAMP)""")
-                spark.sql(f"""INSERT INTO {CAT}.audit.header_mismatches
+                spark.sql(f"""INSERT INTO {S_AUDIT}.header_mismatches
                   VALUES ('{run_id}', '{cfg["source_name"]}', {_q(f["path"])}, {_q(header[:4000])},
                   {_q(", ".join(matched_cols))}, {_q(", ".join(want))}, {pct}, {thr},
                   current_timestamp())""")
@@ -547,7 +566,7 @@ for cfg in get_active_configs():
         else:
             ingest_bronze(cfg, run_id)
     except Exception as e:
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log (run_id, source_name, layer, status,
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log (run_id, source_name, layer, status,
           rows_read, rows_written, rows_rescued, rows_quarantined, rows_merged, error_message, start_ts, end_ts)
           VALUES ('{run_id}', '{cfg['source_name']}', 'bronze', 'failed',
           NULL, NULL, NULL, NULL, NULL, '{str(e).replace("'", "''")[:4000]}', current_timestamp(), current_timestamp())""")
@@ -580,12 +599,12 @@ def rule_expr(rule):
     raise ValueError(f"unknown rule {rule['rule']}")
 
 def get_watermark(src):
-    r = spark.sql(f"SELECT max(last_processed_ingest_ts) w FROM {CAT}.audit.silver_watermarks WHERE source_name='{src}'").collect()[0]["w"]
+    r = spark.sql(f"SELECT max(last_processed_ingest_ts) w FROM {S_AUDIT}.silver_watermarks WHERE source_name='{src}'").collect()[0]["w"]
     return r if r else datetime.datetime(1900, 1, 1)
 
 def silver_target(cfg):
     s = cfg.get("silver") or {}
-    return s.get("target_table", f"{CAT}.silver.{cfg['source_name']}")
+    return s.get("target_table", f"{S_SILVER}.{cfg['source_name']}")
 
 def silver_dedup_keys(cfg):
     s = cfg.get("silver") or {}
@@ -639,15 +658,15 @@ def process_silver(cfg, run_id):
     start_ts = datetime.datetime.now()
     src, keys = cfg["source_name"], silver_dedup_keys(cfg)
     # source_type: database — bronze is a connector-managed CDC table (Lakeflow Connect
-    # writes {CAT}.bronze.<src> directly). Defer until the connector's first run creates
+    # writes {S_BRONZE}.<src> directly). Defer until the connector's first run creates
     # it (same deferred pattern gold uses for missing silver sources).
     _db = str(cfg.get("source_type") or "files").lower() == "database"
-    if _db and not spark.catalog.tableExists(f"{CAT}.bronze.{src}"):
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+    if _db and not spark.catalog.tableExists(f"{S_BRONZE}.{src}"):
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
           (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
            rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
           SELECT '{run_id}', '{src}', 'silver', 'success', 0, 0, 0, 0, 0,
-                 'deferred - bronze CDC table {CAT}.bronze.{src} not created yet (run the Lakeflow Connect pipeline)',
+                 'deferred - bronze CDC table {S_BRONZE}.{src} not created yet (run the Lakeflow Connect pipeline)',
                  timestamp'{start_ts}', timestamp'{datetime.datetime.now()}', NULL""")
         print(f"{src}: deferred (bronze CDC table not created yet)")
         return
@@ -702,7 +721,7 @@ def process_silver(cfg, run_id):
             # NOT EXISTS anti-join pruned to a few files instead of scanning the whole history
             spark.sql(f"ALTER TABLE {hist_tbl} CLUSTER BY ({cb_cols})")
     qcols = ", ".join(f"`{c['name']}` STRING" for c in cfg["columns"])
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.quarantine.{src} (
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_QUAR}.{src} (
       {qcols}, _rescued_data STRING, _source_file STRING, _ingest_ts TIMESTAMP,
       _batch_id STRING, _failed_rules ARRAY<STRING>, _quarantine_ts TIMESTAMP)""")
     # source_type: database — the bronze table is a Lakeflow Connect CDC table carrying
@@ -713,7 +732,7 @@ def process_silver(cfg, run_id):
     # columns only) — so DQ / quarantine / dedup / SCD MERGE / watermark advance stay
     # identical to the file path.
     _wm_col = str((cfg.get("bronze") or {}).get("watermark_column") or "_ingest_ts")
-    _bdf = spark.table(f"{CAT}.bronze.{src}")
+    _bdf = spark.table(f"{S_BRONZE}.{src}")
     if _db:
         _bdf = (_bdf.withColumn("_ingest_ts", F.col(_wm_col).cast("timestamp"))
                     .withColumn("_rescued_data", F.lit(None).cast("string"))
@@ -747,7 +766,7 @@ def process_silver(cfg, run_id):
             .select(*[c["name"] for c in cfg["columns"]], "_rescued_data", "_source_file",
                     "_ingest_ts", "_batch_id", "_failed_rules", "_quarantine_ts"))
     n_quar = quar.count()  # single-pass fix: count BEFORE the write (on the cached df)
-    quar.write.format("delta").mode("append").saveAsTable(f"{CAT}.quarantine.{src}")
+    quar.write.format("delta").mode("append").saveAsTable(f"{S_QUAR}.{src}")
     # Dedup ordering: _ingest_ts can tie when two versions of a key arrive in one microbatch
     # (current_timestamp() is pinned per microbatch) — _file_mtime is the deterministic tiebreak.
     w = Window.partitionBy(*[F.col(k) for k in keys]).orderBy(F.col("_ingest_ts").desc(), F.col("_file_mtime").desc())
@@ -802,16 +821,16 @@ def process_silver(cfg, run_id):
                            for x in (F.sum(F.when(rule_expr(r), 1).otherwise(0)).alias(f"p{i}"),
                                      F.sum(F.when(~rule_expr(r), 1).otherwise(0)).alias(f"f{i}"))]).collect()[0]
         for i, r in enumerate(cfg["quality_rules"]):
-            spark.sql(f"""INSERT INTO {CAT}.audit.dq_metrics VALUES
+            spark.sql(f"""INSERT INTO {S_AUDIT}.dq_metrics VALUES
               ('{run_id}', '{src}', '{r['name']}', {agg_row[f"p{i}"] or 0}, {agg_row[f"f{i}"] or 0}, current_timestamp())""")
     # system rule metrics (runs even when the source has no YAML rules): rescued bronze
     # records are bad records - quarantined, never merged to silver
     agg_r = (df.agg(F.sum(F.when(F.col("_rescued_data").isNull(), 1).otherwise(0)).alias("p"),
                     F.sum(F.when(F.col("_rescued_data").isNotNull(), 1).otherwise(0)).alias("f")).collect()[0])
-    spark.sql(f"""INSERT INTO {CAT}.audit.dq_metrics VALUES
+    spark.sql(f"""INSERT INTO {S_AUDIT}.dq_metrics VALUES
       ('{run_id}', '{src}', 'rescued_in_bronze', {agg_r["p"] or 0}, {agg_r["f"] or 0}, current_timestamp())""")
     max_ing = df.agg(F.max("_ingest_ts")).collect()[0][0]
-    spark.sql(f"""MERGE INTO {CAT}.audit.silver_watermarks t
+    spark.sql(f"""MERGE INTO {S_AUDIT}.silver_watermarks t
       USING (SELECT '{src}' s, timestamp'{max_ing}' w) u ON t.source_name = u.s
       WHEN MATCHED THEN UPDATE SET last_processed_ingest_ts = greatest(t.last_processed_ingest_ts, u.w)
       WHEN NOT MATCHED THEN INSERT (source_name, last_processed_ingest_ts) VALUES (u.s, u.w)""")
@@ -825,7 +844,7 @@ def process_silver(cfg, run_id):
     for f in sorted(set(read_quar) | set(merged_by_file)):
         rq = read_quar.get(f, {"read": 0, "quar": 0})
         m = merged_by_file.get(f, 0)
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
           (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
            rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
           VALUES ('{run_id}', '{src}', 'silver', 'success', {rq["read"]}, {m}, NULL, {rq["quar"]}, {m},
@@ -882,7 +901,7 @@ def backfill_transformations(cfg, run_id):
     msg = (f"[TRANSFORM_BACKFILL] recomputed {len(ts)} transformation(s) from source fields already in silver"
            + (f"; added columns: {', '.join(added)}" if added else "")
            + f"; rows updated per table: {totals}")
-    spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+    spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
       VALUES ('{run_id}', '{src}', 'silver', 'success', NULL, {n_total if n_total else 'NULL'}, NULL, NULL, NULL,
@@ -897,7 +916,7 @@ for cfg in get_active_configs():
         # containment parity with the bronze loop: one source's silver failure (bad
         # config, transient serverless temp-volume quota, ...) is recorded as a failed
         # run_log row instead of failing the whole pipeline run
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log (run_id, source_name, layer, status,
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log (run_id, source_name, layer, status,
           rows_read, rows_written, rows_rescued, rows_quarantined, rows_merged, error_message, start_ts, end_ts)
           VALUES ('{run_id}', '{cfg['source_name']}', 'silver', 'failed',
           NULL, NULL, NULL, NULL, NULL, '{str(e).replace("'", "''")[:4000]}', current_timestamp(), current_timestamp())""")
@@ -957,10 +976,10 @@ def get_active_gold_configs():
     """Active gold entity configs from the control table, ordered by entity name.
     Returns [] when the gold control table does not exist yet (e.g. greenfield before
     the first Config Loader run) — Stage 4b is then a no-op, bronze/silver unchanged."""
-    if not spark.catalog.tableExists(f"{CAT}.config.gold_configs"):
+    if not spark.catalog.tableExists(f"{S_CONFIG}.gold_configs"):
         return []
     return [json.loads(r["config"]) for r in
-            spark.sql(f"SELECT config FROM {CAT}.config.gold_configs WHERE active ORDER BY entity").collect()]
+            spark.sql(f"SELECT config FROM {S_CONFIG}.gold_configs WHERE active ORDER BY entity").collect()]
 
 def _gold_src_df(src):
     """Read one gold source spec: catalog-relative two-part table (silver.sales ->
@@ -991,7 +1010,7 @@ def process_gold(cfg, run_id):
     for s in srcs:
         parts = str(s["table"]).split(".")
         if not spark.catalog.tableExists(f"{CAT}.{parts[0]}.{parts[1]}"):
-            spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+            spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
               (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
                rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
               SELECT '{run_id}', '{ent}', 'gold', 'success', 0, 0, 0, 0, 0,
@@ -1032,7 +1051,7 @@ def process_gold(cfg, run_id):
     # the exact-replace mode (SCD2 merge itself is unchanged — only the updates set
     # shrinks to the affected keys).
     _refresh = str(cfg.get("refresh") or "full").lower()
-    _wm_tbl = f"{CAT}.audit.gold_watermarks"
+    _wm_tbl = f"{S_AUDIT}.gold_watermarks"
     _inc_note, _inc_ok = "", False
     if _refresh == "incremental":
         _als = [str(s.get("alias") or str(s["table"]).split(".")[1]) for s in srcs]
@@ -1067,7 +1086,7 @@ def process_gold(cfg, run_id):
     # Runs BEFORE aggregation so an incremental run that drops the target resets to the
     # full joined view — the affected-keys filter above would otherwise under-fill the
     # rebuilt (empty) table (cold-start semantics: full grain, watermark re-initialized).
-    tgt = f"{CAT}.gold.{ent}"
+    tgt = f"{S_GOLD}.{ent}"
     _want = ([str(gc.get('as') or str(gc['col']).split('.')[-1]) for gc in grain_specs] +
              [str(m['as']) for m in meas] + [str(d['as']) for d in ders])
     _hist = str(cfg.get("history") or "none").lower()
@@ -1107,7 +1126,7 @@ def process_gold(cfg, run_id):
     # (schema-change guard moved above, before aggregation — see _schema_rebuilt)
     # greenfield-safe bootstrap: schema + typed table (runs as the bundle SP in production)
     try:
-        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CAT}.gold COMMENT 'Gold layer - config-driven aggregate marts over silver (framework Stage 4b)'")
+        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {S_GOLD} COMMENT 'Gold layer - config-driven aggregate marts over silver (framework Stage 4b)'")
     except Exception:
         if not spark.catalog.tableExists(tgt):
             raise
@@ -1115,8 +1134,8 @@ def process_gold(cfg, run_id):
     # (user-approved grant decision 2026-12-28; schema-level covers future tables + the
     # generated <entity>_metrics semantic models; best-effort, never blocks the run)
     try:
-        spark.sql(f"GRANT USE SCHEMA ON SCHEMA {CAT}.gold TO `account users`")
-        spark.sql(f"GRANT SELECT ON SCHEMA {CAT}.gold TO `account users`")
+        spark.sql(f"GRANT USE SCHEMA ON SCHEMA {S_GOLD} TO `account users`")
+        spark.sql(f"GRANT SELECT ON SCHEMA {S_GOLD} TO `account users`")
     except Exception as _ge:
         print(f"gold {ent}: grant skipped - {str(_ge)[:160]}")
     # typed target DDL + layout, hoisted so the optional snapshot-history table reuses it
@@ -1227,7 +1246,7 @@ def process_gold(cfg, run_id):
     # CREATEs; later runs ALTER (preserving grants on the view).
     try:
         import yaml as _yml
-        _sm_name = f"{CAT}.gold.{ent}_metrics"
+        _sm_name = f"{S_GOLD}.{ent}_metrics"
         _src = ("SELECT " + ", ".join(_gq(c) for c in _outs_data) + " FROM " + tgt +
                 (" WHERE _is_current" if _hist == "scd2" else ""))
         _mset = {str(m["as"]) for m in meas}
@@ -1275,16 +1294,16 @@ def process_gold(cfg, run_id):
     # semantic-model health registry: written SP-side every gold run so ops and users
     # can confirm the semantic layer without any gold privileges (audit is user-readable)
     try:
-        spark.sql(f"CREATE TABLE IF NOT EXISTS {CAT}.audit.sm_registry "
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {S_AUDIT}.sm_registry "
                   "(entity STRING, sm_name STRING, status STRING, error STRING, updated_ts TIMESTAMP) USING DELTA")
-        spark.sql(f"DELETE FROM {CAT}.audit.sm_registry WHERE entity = '{ent}'")
+        spark.sql(f"DELETE FROM {S_AUDIT}.sm_registry WHERE entity = '{ent}'")
         _safe_err = _sm_err.replace("'", "''")
-        spark.sql(f"INSERT INTO {CAT}.audit.sm_registry VALUES "
-                  f"('{ent}', '{CAT}.gold.{ent}_metrics', '{_sm_status}', '{_safe_err}', current_timestamp())")
+        spark.sql(f"INSERT INTO {S_AUDIT}.sm_registry VALUES "
+                  f"('{ent}', '{S_GOLD}.{ent}_metrics', '{_sm_status}', '{_safe_err}', current_timestamp())")
         print(f"gold {ent}: sm_registry <- {_sm_status}")
     except Exception as _rge:
         print(f"gold {ent}: sm_registry write failed - {str(_rge)[:160]}")
-    spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+    spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
       SELECT '{run_id}', '{ent}', 'gold', 'success', {n_read}, {n_written}, 0, 0, 0,
@@ -1301,7 +1320,7 @@ for _gcfg in get_active_gold_configs():
     except Exception as e:
         _gold_fail += 1
         _emsg = str(e).replace("'", "''")[:2000]
-        spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+        spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
           (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
            rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
           SELECT '{run_id}', '{_gcfg.get("entity")}', 'gold', 'failed', 0, 0, 0, 0, 0,
@@ -1312,14 +1331,14 @@ if _gold_ok or _gold_fail:
 
 spark.sql(f"""
 WITH b AS (SELECT source_name, sum(rows_read) bronze_rows, sum(rows_rescued) rescued
-           FROM {CAT}.audit.run_log WHERE layer='bronze' GROUP BY 1),
+           FROM {S_AUDIT}.run_log WHERE layer='bronze' GROUP BY 1),
      s AS (SELECT source_name, sum(rows_quarantined) quarantined, sum(rows_merged) silver_rows
-           FROM {CAT}.audit.run_log WHERE layer='silver' GROUP BY 1)
+           FROM {S_AUDIT}.run_log WHERE layer='silver' GROUP BY 1)
 SELECT b.source_name, b.bronze_rows, b.rescued, s.quarantined, s.silver_rows
 FROM b LEFT JOIN s ON b.source_name=s.source_name ORDER BY 1""").display()
 
 spark.sql(f"""SELECT source_name, rule_name, sum(failed_rows) failed
-  FROM {CAT}.audit.dq_metrics WHERE failed_rows > 0 GROUP BY 1,2 ORDER BY 1,2""").display()
+  FROM {S_AUDIT}.dq_metrics WHERE failed_rows > 0 GROUP BY 1,2 ORDER BY 1,2""").display()
 
 # COMMAND ----------
 

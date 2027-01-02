@@ -24,6 +24,13 @@ variables:
       setup job (catalog/schemas/volumes, YAML copy, view/notebook/dashboard patching)
       and the alert queries. Override with --var="catalog_name=<name>" or edit here.
     default: mdd_platform
+  schema_map:
+    description: >-
+      JSON map of layer->schema overrides for clients whose naming standards forbid
+      the default schema names (bronze/silver/gold/quarantine/audit/config/ops).
+      Example: --var='schema_map={"audit":"mdd_audit","quarantine":"mdd_rejects"}'.
+      Unlisted layers keep default names; every notebook resolves schemas through it.
+    default: '{}'
   warehouse_name:
     description: >-
       Name of the SQL warehouse in the TARGET workspace used by the Ops Dashboard

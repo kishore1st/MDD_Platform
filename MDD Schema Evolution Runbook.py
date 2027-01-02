@@ -56,7 +56,26 @@ from databricks.sdk import WorkspaceClient
 # Catalog: bundle variable (schema-evolution job passes catalog_name; default mdd_platform)
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or "mdd_platform"
-CFG_VOL = f"/Volumes/{CAT}/config/config_files"
+
+# Schema map - conventional layer schema names, overridable per deployment without code
+# edits: pass widget `schema_map` (JSON, e.g. {"silver": "s_silver", "audit": "audit2"})
+# from bundle/job params. Defaults preserve the original layout. run_log `layer` values,
+# YAML section keys (bronze:/silver:) and dropdown/plan labels stay semantic and are
+# intentionally untouched by this map (physical data-layer SCHEMA names only).
+import json as _sj
+try:
+    dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON")
+except Exception:
+    pass
+SCHEMAS = {"bronze": "bronze", "silver": "silver", "gold": "gold", "audit": "audit",
+           "config": "config", "quarantine": "quarantine", "ops": "ops", "landing": "landing"}
+try:
+    SCHEMAS.update({k: str(v).strip() for k, v in (_sj.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()})
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+S_BRONZE, S_SILVER, S_GOLD = f"{CAT}.{SCHEMAS['bronze']}", f"{CAT}.{SCHEMAS['silver']}", f"{CAT}.{SCHEMAS['gold']}"
+S_AUDIT, S_CONFIG, S_QUAR, S_OPS = f"{CAT}.{SCHEMAS['audit']}", f"{CAT}.{SCHEMAS['config']}", f"{CAT}.{SCHEMAS['quarantine']}", f"{CAT}.{SCHEMAS['ops']}"
+CFG_VOL = f"/Volumes/{CAT}/{SCHEMAS['config']}/config_files"
 LOADER_NB = "/MDD_DataPlatform/MDD Config Loader"
 MASK_FN_TYPES = {"name", "email", "phone", "street_address", "financial"}  # mirrors config loader MASK_FN
 TECH_COLS = {"_rescued_data", "_source_file", "_file_mtime", "_ingest_ts", "_batch_id",
@@ -101,9 +120,9 @@ def layer_tables(cfg):
     """Existing framework target tables for this source (same conventions as the framework/loader)."""
     b, s, q = cfg.get("bronze") or {}, cfg.get("silver") or {}, cfg.get("quarantine") or {}
     strategy = (s.get("merge_strategy") or cfg.get("merge_strategy") or "scd1").lower()
-    silver_t = s.get("target_table", f"{CAT}.silver.{cfg['source_name']}")
-    cand = {"bronze": b.get("target_table", f"{CAT}.bronze.{cfg['source_name']}"),
-            "quarantine": q.get("target_table", f"{CAT}.quarantine.{cfg['source_name']}"),
+    silver_t = s.get("target_table", f"{S_SILVER}.{cfg['source_name']}")
+    cand = {"bronze": b.get("target_table", f"{S_BRONZE}.{cfg['source_name']}"),
+            "quarantine": q.get("target_table", f"{S_QUAR}.{cfg['source_name']}"),
             "silver": silver_t}
     if strategy in ("scd2", "scd1+scd2"):
         cand["history"] = (s.get("scd2") or {}).get("target_table") or f"{silver_t}_history"
@@ -385,7 +404,7 @@ if ACTION == "ADD_RULES":
         print("YAML updated.")
         print(run_config_loader())
         stored = json.loads(spark.sql(
-            f"SELECT quality_rules FROM {CAT}.config.pipeline_configs WHERE source_name='{SRC}'"
+            f"SELECT quality_rules FROM {S_CONFIG}.pipeline_configs WHERE source_name='{SRC}'"
         ).collect()[0]["quality_rules"])
         stored_names = {r.get("name") for r in stored}
         yaml_now = {r.get("name") for r in load_cfg(SRC).get("quality_rules") or []}

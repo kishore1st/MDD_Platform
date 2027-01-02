@@ -22,7 +22,26 @@
 # Parameters — adjust only these
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or 'mdd_platform'
-OPS = f'{CAT}.ops'
+
+# Schema map - conventional layer schema names, overridable per deployment without code
+# edits: pass widget `schema_map` (JSON, e.g. {"silver": "s_silver", "audit": "audit2"})
+# from bundle/job params. Defaults preserve the original layout. The information_schema
+# existence guard and norm() fallbacks below use the map, so renamed schemas are honored
+# everywhere. YAML section keys stay semantic and are intentionally untouched.
+import json as _sj
+try:
+    dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON")
+except Exception:
+    pass
+SCHEMAS = {"bronze": "bronze", "silver": "silver", "gold": "gold", "audit": "audit",
+           "config": "config", "quarantine": "quarantine", "ops": "ops", "landing": "landing"}
+try:
+    SCHEMAS.update({k: str(v).strip() for k, v in (_sj.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()})
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+S_BRONZE, S_SILVER, S_GOLD = f"{CAT}.{SCHEMAS['bronze']}", f"{CAT}.{SCHEMAS['silver']}", f"{CAT}.{SCHEMAS['gold']}"
+S_AUDIT, S_CONFIG, S_QUAR, S_OPS = f"{CAT}.{SCHEMAS['audit']}", f"{CAT}.{SCHEMAS['config']}", f"{CAT}.{SCHEMAS['quarantine']}", f"{CAT}.{SCHEMAS['ops']}"
+OPS = f'{S_OPS}'
 
 import yaml
 
@@ -35,7 +54,7 @@ def norm(t, schema):
     return f'{CAT}.{schema}.{parts[0]}'
 
 cfgs = []
-for r in spark.sql(f"SELECT source_name, config, active FROM {CAT}.config.pipeline_configs ORDER BY source_name").collect():
+for r in spark.sql(f"SELECT source_name, config, active FROM {S_CONFIG}.pipeline_configs ORDER BY source_name").collect():
     if not r.active:
         print(f"SKIP (inactive): {r.source_name}")
         continue
@@ -45,16 +64,16 @@ for r in spark.sql(f"SELECT source_name, config, active FROM {CAT}.config.pipeli
     record_key = (keys[0] if keys else None) or ((cfg.get('columns') or [{}])[0].get('name')) or 'record_key'
     cfgs.append({
         'src': r.source_name,
-        'bronze_t': norm((cfg.get('bronze') or {}).get('target_table') or r.source_name, 'bronze'),
-        'silver_t': norm(silver_cfg.get('target_table') or r.source_name, 'silver'),
-        'quar_t':   norm((cfg.get('quarantine') or {}).get('target_table') or r.source_name, 'quarantine'),
+        'bronze_t': norm((cfg.get('bronze') or {}).get('target_table') or r.source_name, SCHEMAS['bronze']),
+        'silver_t': norm(silver_cfg.get('target_table') or r.source_name, SCHEMAS['silver']),
+        'quar_t':   norm((cfg.get('quarantine') or {}).get('target_table') or r.source_name, SCHEMAS['quarantine']),
         'record_key': record_key,
     })
 print(f"{len(cfgs)} active sources: {[c['src'] for c in cfgs]}")
 
 # ---- 2) existence guard ----
 existing = {(r.table_schema, r.table_name) for r in spark.sql(
-    f"SELECT table_schema, table_name FROM {CAT}.information_schema.tables WHERE table_schema IN ('bronze','silver','quarantine')"
+    f"SELECT table_schema, table_name FROM {CAT}.information_schema.tables WHERE table_schema IN ('{SCHEMAS['bronze']}','{SCHEMAS['silver']}','{SCHEMAS['quarantine']}')"
 ).collect()}
 
 def exists(t):
@@ -68,7 +87,7 @@ def placeholder(cols):
 
 def apply(view, cols, body, n):
     sql = (f"CREATE OR REPLACE VIEW {OPS}.{view} ({', '.join(cols)})\n"
-           f"COMMENT 'CONFIG-DRIVEN: generated from active sources in {CAT}.config.pipeline_configs - re-run this builder to include new sources'\n"
+           f"COMMENT 'CONFIG-DRIVEN: generated from active sources in {S_CONFIG}.pipeline_configs - re-run this builder to include new sources'\n"
            f"AS {body}")
     spark.sql(sql)
     print(f"  CREATED/REPLACED {OPS}.{view} ({n} source branches)")
@@ -131,22 +150,23 @@ print("\nsource-driven views rebuild complete")
 # Catalog-parameterized like every view in this builder ({CAT} from the bundle's
 # catalog_name variable; lineage full names are lowercased, hence _cat_l).
 _cat_l = CAT.lower()
+_g_l = SCHEMAS['gold'].lower()
 spark.sql(f"""
 CREATE OR REPLACE VIEW {OPS}.v_gold_lineage AS
 WITH cfg AS (
   SELECT entity, src.table AS src_table, src.alias, src.`join` AS join_expr
-  FROM {CAT}.config.gold_configs g
+  FROM {S_CONFIG}.gold_configs g
   LATERAL VIEW explode(from_json(g.sources, 'array<struct<table:string,alias:string,`join`:array<string>>>')) t AS src
 ),
 lin AS (
   SELECT lower(source_table_full_name) src, lower(target_table_full_name) tgt,
          count(*) events_30d, max(event_time) last_lineage_event
   FROM system.access.table_lineage
-  WHERE event_date >= current_date() - INTERVAL 30 DAY AND source_table_schema = 'silver'
+  WHERE event_date >= current_date() - INTERVAL 30 DAY AND source_table_schema = '{SCHEMAS['silver']}'
   GROUP BY 1, 2
 )
 SELECT c.entity,
-       concat('{_cat_l}.gold.', c.entity) AS mart_table,
+       concat('{_cat_l}.{_g_l}.', c.entity) AS mart_table,
        lower(concat('{_cat_l}.', c.src_table)) AS configured_source,
        c.alias AS source_alias,
        concat_ws(' AND ', c.join_expr) AS join_condition,
@@ -154,7 +174,7 @@ SELECT c.entity,
        l.last_lineage_event,
        CASE WHEN l.events_30d IS NULL THEN 'missing' ELSE 'ok' END AS lineage_status
 FROM cfg c
-LEFT JOIN lin l ON l.tgt = concat('{_cat_l}.gold.', lower(c.entity))
+LEFT JOIN lin l ON l.tgt = concat('{_cat_l}.{_g_l}.', lower(c.entity))
                AND l.src = lower(concat('{_cat_l}.', c.src_table))
 """)
 print(f"  CREATED/REPLACED {OPS}.v_gold_lineage (configured sources vs UC lineage, 30d)")

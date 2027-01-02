@@ -13,9 +13,28 @@ from pyspark.sql import functions as F
 # Catalog: bundle variable (runbook job passes catalog_name; default mdd_platform)
 dbutils.widgets.text("catalog_name", "mdd_platform", "MDD catalog (bundle passes ${var.catalog_name})")
 CAT = dbutils.widgets.get("catalog_name").strip() or "mdd_platform"
+
+# Schema map - conventional layer schema names, overridable per deployment without code
+# edits: pass widget `schema_map` (JSON, e.g. {"silver": "s_silver", "audit": "audit2"})
+# from bundle/job params. Defaults preserve the original layout. run_log `layer` values,
+# YAML section keys (bronze:/silver:) and dropdown/plan labels stay semantic and are
+# intentionally untouched by this map (physical data-layer SCHEMA names only).
+import json as _sj
+try:
+    dbutils.widgets.text("schema_map", "{}", "Schema-name overrides JSON")
+except Exception:
+    pass
+SCHEMAS = {"bronze": "bronze", "silver": "silver", "gold": "gold", "audit": "audit",
+           "config": "config", "quarantine": "quarantine", "ops": "ops", "landing": "landing"}
+try:
+    SCHEMAS.update({k: str(v).strip() for k, v in (_sj.loads(dbutils.widgets.get("schema_map") or "{}")).items() if str(v).strip()})
+except Exception as _se:
+    print(f"schema_map widget ignored: {str(_se)[:120]}")
+S_BRONZE, S_SILVER, S_GOLD = f"{CAT}.{SCHEMAS['bronze']}", f"{CAT}.{SCHEMAS['silver']}", f"{CAT}.{SCHEMAS['gold']}"
+S_AUDIT, S_CONFIG, S_QUAR, S_OPS = f"{CAT}.{SCHEMAS['audit']}", f"{CAT}.{SCHEMAS['config']}", f"{CAT}.{SCHEMAS['quarantine']}", f"{CAT}.{SCHEMAS['ops']}"
 # Framework runs are invoked via the orchestration JOB (run_framework below):
 # a nested notebook run from job context hits REQUEST_LIMIT_EXCEEDED (single-run limit).
-CKPT_VOL = f"/Volumes/{CAT}/config/checkpoints"
+CKPT_VOL = f"/Volumes/{CAT}/{SCHEMAS['config']}/checkpoints"
 
 dbutils.widgets.text("source_name", "", "REQUIRED: source to process (e.g. src_002_orders)")
 dbutils.widgets.dropdown("mode", "dry", ["dry", "load", "backfill", "restore", "rebuild", "retire"], "Runbook mode")
@@ -30,7 +49,7 @@ RTS = dbutils.widgets.get("restore_ts").strip()
 CONFIRM = dbutils.widgets.get("confirm").strip().lower() == "true"
 
 def _q(s): return "'" + str(s).replace("'", "''") + "'"
-spark.sql(f"""CREATE TABLE IF NOT EXISTS {CAT}.audit.run_log (
+spark.sql(f"""CREATE TABLE IF NOT EXISTS {S_AUDIT}.run_log (
   run_id STRING, source_name STRING, layer STRING, status STRING, rows_read BIGINT,
   rows_written BIGINT, rows_rescued BIGINT, rows_quarantined BIGINT, rows_merged BIGINT,
   error_message STRING, start_ts TIMESTAMP, end_ts TIMESTAMP, file_name STRING)""")
@@ -39,7 +58,7 @@ def log_runbook(src, status, msg):
     run_id = "runbook_" + datetime.datetime.now().strftime("%Y%m%d%H%M%S")
     # explicit column list (never positional VALUES): run_log gained file_name with the
     # framework's per-file grain, and positional inserts broke with arity mismatch
-    spark.sql(f"""INSERT INTO {CAT}.audit.run_log
+    spark.sql(f"""INSERT INTO {S_AUDIT}.run_log
       (run_id, source_name, layer, status, rows_read, rows_written, rows_rescued,
        rows_quarantined, rows_merged, error_message, start_ts, end_ts, file_name)
       VALUES ('{run_id}', '{src}', 'runbook', '{status}', NULL, NULL, NULL, NULL, NULL,
@@ -92,18 +111,18 @@ if not SRC:
     raise ValueError("source_name parameter is required")
 # retire reaches inactive sources too (that is its whole point) - the active filter
 # is skipped for it, but the source row must still exist
-cfg_rows = spark.sql(f"""SELECT config FROM {CAT}.config.pipeline_configs
+cfg_rows = spark.sql(f"""SELECT config FROM {S_CONFIG}.pipeline_configs
     WHERE source_name = '{SRC.replace("'", "''")}'{' AND active = true' if MODE != 'retire' else ''}""").collect()
 if not cfg_rows:
-    raise ValueError(f"source '{SRC}' not found{' or inactive' if MODE != 'retire' else ''} in {CAT}.config.pipeline_configs")
+    raise ValueError(f"source '{SRC}' not found{' or inactive' if MODE != 'retire' else ''} in {S_CONFIG}.pipeline_configs")
 cfg = json.loads(cfg_rows[0]["config"])
 s_cfg = cfg.get("silver") or {}
 strategy = (s_cfg.get("merge_strategy") or cfg.get("merge_strategy") or "scd1").lower()
-silver_tbl = s_cfg.get("target_table", f"{CAT}.silver.{SRC}")
-bronze_tbl = (cfg.get("bronze") or {}).get("target_table", f"{CAT}.bronze.{SRC}")
+silver_tbl = s_cfg.get("target_table", f"{S_SILVER}.{SRC}")
+bronze_tbl = (cfg.get("bronze") or {}).get("target_table", f"{S_BRONZE}.{SRC}")
 hist_tbl = ((s_cfg.get("scd2") or {}).get("target_table") or f"{silver_tbl}_history")
 
-wm_row = spark.sql(f"""SELECT max(last_processed_ingest_ts) w FROM {CAT}.audit.silver_watermarks
+wm_row = spark.sql(f"""SELECT max(last_processed_ingest_ts) w FROM {S_AUDIT}.silver_watermarks
     WHERE source_name = '{SRC}'""").collect()[0]["w"]
 wm = wm_row if wm_row else datetime.datetime(1900, 1, 1)
 pending = (spark.table(bronze_tbl).where(F.col("_ingest_ts") > F.lit(wm)).count()
@@ -136,7 +155,7 @@ elif MODE == "restore":
         spark.sql(f"RESTORE TABLE {t} TO TIMESTAMP AS OF '{RTS}'")
     # realign watermark to the restored state so the next incremental run continues from there
     restored_max = spark.table(silver_tbl).agg(F.max("_ingest_ts")).collect()[0][0]
-    spark.sql(f"""MERGE INTO {CAT}.audit.silver_watermarks t
+    spark.sql(f"""MERGE INTO {S_AUDIT}.silver_watermarks t
       USING (SELECT '{SRC}' s, timestamp'{restored_max}' w) u ON t.source_name = u.s
       WHEN MATCHED THEN UPDATE SET last_processed_ingest_ts = u.w
       WHEN NOT MATCHED THEN INSERT (source_name, last_processed_ingest_ts) VALUES (u.s, u.w)""")
@@ -145,14 +164,14 @@ elif MODE == "restore":
 elif MODE == "rebuild":
     if not CONFIRM:
         raise ValueError("rebuild is destructive: set confirm=true")
-    drops = [silver_tbl, f"{CAT}.quarantine.{SRC}"]
+    drops = [silver_tbl, f"{S_QUAR}.{SRC}"]
     if strategy in ("scd2", "scd1+scd2"):
         drops.append(hist_tbl)
     drops.append(bronze_tbl)
     for t in drops:
         spark.sql(f"DROP TABLE IF EXISTS {t}")
     dbutils.fs.rm(f"{CKPT_VOL}/{SRC}", True)
-    spark.sql(f"DELETE FROM {CAT}.audit.silver_watermarks WHERE source_name = '{SRC}'")
+    spark.sql(f"DELETE FROM {S_AUDIT}.silver_watermarks WHERE source_name = '{SRC}'")
     print("dropped tables + checkpoint + watermark; running framework for full rebuild...")
     rid = run_framework({"source_name": SRC, "catalog_name": CAT})
     # PII catchup: masks/tags died with the dropped tables — re-run the config loader so PII
@@ -166,7 +185,7 @@ elif MODE == "retire":
     # Audit history (run_log, dq_metrics) and landing files are kept.
     if not CONFIRM:
         raise ValueError("retire is destructive: set confirm=true (inspect first with mode=dry)")
-    drops = [silver_tbl, f"{CAT}.quarantine.{SRC}"]
+    drops = [silver_tbl, f"{S_QUAR}.{SRC}"]
     if strategy in ("scd2", "scd1+scd2"):
         drops.append(hist_tbl)
     drops.append(bronze_tbl)
@@ -178,8 +197,8 @@ elif MODE == "retire":
         ckpt = "removed"
     except Exception:
         ckpt = "none found"
-    spark.sql(f"DELETE FROM {CAT}.audit.silver_watermarks WHERE source_name = '{SRC}'")
-    spark.sql(f"UPDATE {CAT}.config.pipeline_configs SET active = false WHERE source_name = '{SRC}'")
+    spark.sql(f"DELETE FROM {S_AUDIT}.silver_watermarks WHERE source_name = '{SRC}'")
+    spark.sql(f"UPDATE {S_CONFIG}.pipeline_configs SET active = false WHERE source_name = '{SRC}'")
     log_runbook(SRC, "success",
                 f"retired: dropped {dropped}, checkpoint {ckpt}, watermark row deleted, "
                 f"config deactivated (landing files + audit history kept)")
