@@ -1,0 +1,34 @@
+name: MDD Platform Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish GitHub Release from CHANGELOG
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract release notes for ${{ github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"## {re.escape(tag)}.*?(?=
+## |\Z)", text, re.S)
+          notes = m.group(0).strip() if m else "(no CHANGELOG section for this tag - see CHANGELOG.md)"
+          pathlib.Path("RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          EOF
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_NOTES.md
+          files: VERSION
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
